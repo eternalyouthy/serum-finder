@@ -32,10 +32,12 @@ payload.rc
 dist/
 release-assets/
 docs/
+*.patch
 
 # AI agent instructions and settings stay local, not in the public repo
 AGENTS.md
 CLAUDE.md
 GEMINI.md
 BUG_HISTORY.md
+TODO.md
 .claude/

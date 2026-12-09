@@ -64,8 +64,10 @@ struct PresetFolder
 // The plugin's Standalone build, installed as a desktop app next to the DAW plugin.
 #if JUCE_MAC
 const juce::String kDesktopAppName { "Serum Finder.app" };
-#else
+#elif JUCE_WINDOWS
 const juce::String kDesktopAppName { "Serum Finder.exe" };
+#else
+const juce::String kDesktopAppName { "Serum Finder" };  // plain ELF executable
 #endif
 
 struct DetectedEnv
@@ -78,8 +80,11 @@ struct DetectedEnv
     juce::File desktopApp;  // Standalone build: "Serum Finder.exe" / "Serum Finder.app"; may be missing
 #if JUCE_MAC
     juce::String defaultVst3Dir { "/Library/Audio/Plug-Ins/VST3" };
-#else
+#elif JUCE_WINDOWS
     juce::String defaultVst3Dir { "C:\\Program Files\\Common Files\\VST3" };
+#else
+    // Per-user VST3 folder every Linux DAW scans (Bitwig, Reaper, Ardour, Renoise, ...)
+    juce::String defaultVst3Dir { juce::File::getSpecialLocation(juce::File::userHomeDirectory).getChildFile(".vst3").getFullPathName() };
 #endif
     juce::String s1Plugin;
     juce::String s2Plugin;
@@ -117,8 +122,13 @@ juce::File getStandaloneRoot()
 #elif JUCE_MAC
     return appDataDir();
 #else
-    return juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
-        .getChildFile("SerumFinder");
+    // $XDG_DATA_HOME/SerumFinder (~/.local/share/SerumFinder): backend, models, venv, desktop app.
+    // backend.json and server.log stay in ~/.config/SerumFinder, where server.py and the plugin look.
+    const auto xdgData = juce::SystemStats::getEnvironmentVariable("XDG_DATA_HOME", {});
+    const auto base = juce::File::isAbsolutePath(xdgData)
+        ? juce::File(xdgData)
+        : juce::File::getSpecialLocation(juce::File::userHomeDirectory).getChildFile(".local/share");
+    return base.getChildFile("SerumFinder");
 #endif
 }
 
@@ -135,12 +145,27 @@ juce::File getVenvPython(const juce::File& projectRoot)
 }
 
 #if JUCE_MAC
-void fixMacBundlePermissions(const juce::File& bundleDir)
+void fixBundlePermissions(const juce::File& bundleDir)
 {
     auto macOsDir = bundleDir.getChildFile("Contents/MacOS");
     if (!macOsDir.isDirectory())
         return;
     for (const auto& f : macOsDir.findChildFiles(juce::File::findFiles, true))
+        f.setExecutePermission(true);
+}
+#elif ! JUCE_WINDOWS
+// juce::ZipFile does not restore the executable bit: the .so in a VST3 bundle and the desktop app need it.
+void fixBundlePermissions(const juce::File& bundleDir)
+{
+    if (bundleDir.existsAsFile())
+    {
+        bundleDir.setExecutePermission(true);
+        return;
+    }
+    auto binDir = bundleDir.getChildFile("Contents/x86_64-linux");
+    if (!binDir.isDirectory())
+        return;
+    for (const auto& f : binDir.findChildFiles(juce::File::findFiles, true))
         f.setExecutePermission(true);
 }
 #endif
@@ -177,7 +202,8 @@ bool extractPayloadFromZip(juce::ZipFile& zip, const juce::File& targetDir, juce
         {
             if (const auto b = bundleOfEntry(e->filename); b.isNotEmpty())
                 zipBundles.addIfNotAlreadyThere(b);
-            zipHasApp = zipHasApp || e->filename.startsWith(kDesktopAppName);
+            // Exact name or bundle folder: on Linux the app is "Serum Finder", a prefix of every bundle name.
+            zipHasApp = zipHasApp || e->filename == kDesktopAppName || e->filename.startsWith(kDesktopAppName + "/");
         }
     }
 
@@ -192,9 +218,12 @@ bool extractPayloadFromZip(juce::ZipFile& zip, const juce::File& targetDir, juce
         alreadyUpToDate = alreadyUpToDate && targetDir.getChildFile(b).isDirectory();
     if (alreadyUpToDate)
     {
-#if JUCE_MAC
+#if ! JUCE_WINDOWS
         for (const auto& b : zipBundles)
-            fixMacBundlePermissions(targetDir.getChildFile(b));
+            fixBundlePermissions(targetDir.getChildFile(b));
+ #if ! JUCE_MAC
+        fixBundlePermissions(targetDir.getChildFile(kDesktopAppName));
+ #endif
 #endif
         return true;
     }
@@ -235,8 +264,8 @@ bool extractPayloadFromZip(juce::ZipFile& zip, const juce::File& targetDir, juce
         auto staged = stageDir.getChildFile(bundleName);
         if (!staged.exists())
             return true;
-#if JUCE_MAC
-        fixMacBundlePermissions(staged);
+#if ! JUCE_WINDOWS
+        fixBundlePermissions(staged);
 #endif
         auto live = targetDir.getChildFile(bundleName);
         auto bak = targetDir.getChildFile(bundleName + ".__bak");
@@ -269,6 +298,9 @@ bool extractPayloadFromZip(juce::ZipFile& zip, const juce::File& targetDir, juce
         }
     }
     stageDir.deleteRecursively();
+#if ! JUCE_WINDOWS && ! JUCE_MAC
+    fixBundlePermissions(targetDir.getChildFile(kDesktopAppName));
+#endif
 
     if (verIdx >= 0)
     {
@@ -311,8 +343,14 @@ bool extractEmbeddedPayloadIfNeeded(const juce::File& targetDir, juce::String& o
     juce::ZipFile zip(resZip);
     return extractPayloadFromZip(zip, targetDir, outError);
 #else
-    juce::ignoreUnused(targetDir, outError);
-    return false;
+    // Linux: the tarball ships payload.zip next to the SerumFinderSetup executable.
+    auto resZip = juce::File::getSpecialLocation(juce::File::currentExecutableFile)
+                      .getParentDirectory()
+                      .getChildFile("payload.zip");
+    if (!resZip.existsAsFile())
+        return false;
+    juce::ZipFile zip(resZip);
+    return extractPayloadFromZip(zip, targetDir, outError);
 #endif
 }
 
@@ -437,6 +475,84 @@ DetectedEnv detectEnvironment()
     if (auto d = findMacPresets("Serum Presets"); d.isDirectory())
         env.folders.add({ "Serum 1 Presets", "serum1", d.getFullPathName() });
     if (auto d = findMacPresets("Serum 2 Presets"); d.isDirectory())
+        env.folders.add({ "Serum 2 Presets", "serum2", d.getFullPathName() });
+#elif ! JUCE_WINDOWS
+    // Linux. Serum has no native Linux build: it runs through yabridge (Wine), which puts Linux
+    // VST3 wrappers in ~/.vst3/yabridge. Presets live in the Wine prefix's Documents folder.
+    auto firstExisting = [](std::initializer_list<juce::File> cands) -> juce::File {
+        for (const auto& c : cands)
+            if (c.exists())
+                return c;
+        return {};
+    };
+    for (const auto* build : { "plugin/build-linux", "plugin/build" })
+    {
+        auto artefacts = env.projectRoot.getChildFile(build);
+        if (! env.synthVst3.exists())
+            env.synthVst3 = firstExisting({ artefacts.getChildFile("SerumFinder_artefacts/Release/VST3/Serum Finder.vst3"),
+                                            artefacts.getChildFile("SerumFinder_artefacts/VST3/Serum Finder.vst3") });
+        if (! env.captureVst3.exists())
+            env.captureVst3 = firstExisting({ artefacts.getChildFile("SerumFinderCapture_artefacts/Release/VST3/Serum Finder Capture.vst3"),
+                                              artefacts.getChildFile("SerumFinderCapture_artefacts/VST3/Serum Finder Capture.vst3") });
+        if (! env.desktopApp.existsAsFile())
+            env.desktopApp = firstExisting({ artefacts.getChildFile("SerumFinder_artefacts/Release/Standalone/Serum Finder"),
+                                             artefacts.getChildFile("SerumFinder_artefacts/Standalone/Serum Finder") });
+    }
+    if (! env.synthVst3.exists())
+        env.synthVst3 = firstExisting({ env.projectRoot.getChildFile("Serum Finder.vst3"), localDir.getChildFile("Serum Finder.vst3") });
+    if (! env.captureVst3.exists())
+        env.captureVst3 = firstExisting({ env.projectRoot.getChildFile("Serum Finder Capture.vst3"), localDir.getChildFile("Serum Finder Capture.vst3") });
+    if (! env.desktopApp.existsAsFile())
+        env.desktopApp = firstExisting({ env.projectRoot.getChildFile(kDesktopAppName) });
+    if (! env.synthVst3.exists())  // keep a path for the "Plugin build not found" message
+        env.synthVst3 = localDir.getChildFile("Serum Finder.vst3");
+
+    const auto home = juce::File::getSpecialLocation(juce::File::userHomeDirectory);
+    const juce::File userVst3 = home.getChildFile(".vst3");
+    const juce::File userVst2 = home.getChildFile(".vst");
+    juce::Array<juce::File> vst3Roots { userVst3.getChildFile("yabridge"), userVst3,
+                                        juce::File("/usr/local/lib/vst3"), juce::File("/usr/lib/vst3") };
+
+    for (const auto& root : vst3Roots)
+    {
+        if (env.s1Plugin.isEmpty())
+            if (auto c = firstExisting({ root.getChildFile("Serum.vst3"), root.getChildFile("Xfer/Serum.vst3"),
+                                         root.getChildFile("Xfer Records/Serum.vst3") }); c.exists())
+                env.s1Plugin = c.getFullPathName();
+        if (env.s2Plugin.isEmpty())
+            if (auto c = firstExisting({ root.getChildFile("Serum2.vst3"), root.getChildFile("Xfer/Serum2.vst3"),
+                                         root.getChildFile("Xfer Records/Serum2.vst3") }); c.exists())
+                env.s2Plugin = c.getFullPathName();
+    }
+    if (env.s1Plugin.isEmpty())
+        if (auto c = firstExisting({ userVst2.getChildFile("yabridge/Serum_x64.so"), userVst2.getChildFile("yabridge/Xfer/Serum_x64.so"),
+                                     userVst2.getChildFile("Serum_x64.so") }); c.exists())
+            env.s1Plugin = c.getFullPathName();
+
+    // ~/Documents, then the Documents folder of every user in the Wine prefix ($WINEPREFIX or ~/.wine).
+    juce::Array<juce::File> docsRoots { juce::File::getSpecialLocation(juce::File::userDocumentsDirectory), home.getChildFile("Documents") };
+    const auto winePrefixEnv = juce::SystemStats::getEnvironmentVariable("WINEPREFIX", {});
+    for (const auto& prefix : { juce::File::isAbsolutePath(winePrefixEnv) ? juce::File(winePrefixEnv) : juce::File(),
+                                home.getChildFile(".wine") })
+    {
+        auto users = prefix.getChildFile("drive_c/users");
+        if (prefix == juce::File() || ! users.isDirectory())
+            continue;
+        for (const auto& u : users.findChildFiles(juce::File::findDirectories, false))
+        {
+            docsRoots.add(u.getChildFile("Documents"));
+            docsRoots.add(u.getChildFile("My Documents"));
+        }
+    }
+    auto findLinuxPresets = [&](const juce::String& sub) -> juce::File {
+        for (const auto& docs : docsRoots)
+            if (auto d = docs.getChildFile("Xfer").getChildFile(sub).getChildFile("Presets"); d.isDirectory())
+                return d;
+        return {};
+    };
+    if (auto d = findLinuxPresets("Serum Presets"); d.isDirectory())
+        env.folders.add({ "Serum 1 Presets", "serum1", d.getFullPathName() });
+    if (auto d = findLinuxPresets("Serum 2 Presets"); d.isDirectory())
         env.folders.add({ "Serum 2 Presets", "serum2", d.getFullPathName() });
 #else
     auto synthInBuild = env.projectRoot.getChildFile("plugin/build/SerumFinder_artefacts/Release/VST3/Serum Finder.vst3");
@@ -778,7 +894,9 @@ juce::File resolveAuDirForVst3Dir(const juce::File& targetVst3Dir)
     return juce::File::getSpecialLocation(juce::File::userHomeDirectory)
         .getChildFile("Library/Audio/Plug-Ins/Components");
 }
+#endif
 
+#if ! JUCE_WINDOWS
 bool runToolSync(const juce::StringArray& args, juce::String& outOutput, int timeoutMs = 30000)
 {
     juce::ChildProcess cp;
@@ -947,7 +1065,11 @@ juce::StringArray stopBackendProcesses(const juce::File& projectRoot)
     runToolSync({ "/usr/bin/pkill", "-f", rootPath + "/(server|index_library)\\.py" }, out, 5000);
     runToolSync({ "/usr/bin/pkill", "-f", "src\\.render_worker" }, out, 5000);
 #else
-    juce::ignoreUnused(projectRoot);
+    // Linux: same as macOS; pkill is found through PATH (/usr/bin or /bin depending on the distro).
+    const auto rootPath = projectRoot.getFullPathName();
+    juce::String out;
+    runToolSync({ "pkill", "-f", rootPath + "/(server|index_library)\\.py" }, out, 5000);
+    runToolSync({ "pkill", "-f", "src\\.render_worker" }, out, 5000);
 #endif
     return killed;
 }
@@ -1012,9 +1134,10 @@ bool forceCloseLockingProcesses(const juce::File& targetVst3Dir, const juce::Fil
     outSummary = "Stopped background Serum Finder services. Click Install to continue.";
     return true;
 #else
-    juce::ignoreUnused(targetVst3Dir, projectRoot);
-    outSummary = "Force close is only available on Windows.";
-    return false;
+    juce::ignoreUnused(targetVst3Dir);
+    stopBackendProcesses(projectRoot);
+    outSummary = "Stopped background Serum Finder services. Close your DAW if it still uses the plugin, then click Install.";
+    return true;
 #endif
 }
 
@@ -1144,9 +1267,35 @@ bool syncBundles(const juce::File& targetDir, const juce::Array<juce::File>& sou
     }
     return runElevatedShellScript(sh, outError);
 #else
-    juce::ignoreUnused(targetDir, sources, removeNames, extraElevatedCommands);
-    outError = "Bundle installation is only implemented on Windows and macOS.";
-    return false;
+    // Linux: plugins go to a per-user folder (~/.vst3 by default), so no elevation is needed.
+    juce::ignoreUnused(extraElevatedCommands);
+    if (!targetDir.createDirectory() || !isDirectoryDirectlyWritable(targetDir))
+    {
+        outError = "Cannot write to " + targetDir.getFullPathName()
+                   + ". Choose a folder you own, e.g. ~/.vst3 (system folders need root).";
+        return false;
+    }
+    for (const auto& n : removeNames)
+    {
+        auto f = targetDir.getChildFile(n);
+        if (f.exists() && !f.deleteRecursively())
+        {
+            outError = "Failed to remove " + f.getFullPathName();
+            return false;
+        }
+    }
+    for (const auto& src : sources)
+    {
+        auto dst = targetDir.getChildFile(src.getFileName());
+        const bool ok = src.isDirectory() ? src.copyDirectoryTo(dst) : src.copyFileTo(dst);
+        if (!ok)
+        {
+            outError = "Failed to copy " + src.getFileName() + " to " + targetDir.getFullPathName();
+            return false;
+        }
+        fixBundlePermissions(dst);
+    }
+    return true;
 #endif
 }
 
@@ -1213,6 +1362,23 @@ juce::File desktopAppInstallDir()
         return sysApps;
     return juce::File::getSpecialLocation(juce::File::userHomeDirectory).getChildFile("Applications");
 }
+#else
+// Linux: the app lives in ~/.local/share/SerumFinder/app; a .desktop entry puts it in the app menu.
+juce::File desktopAppInstallDir() { return getStandaloneRoot().getChildFile("app"); }
+
+juce::File xdgDataHome()
+{
+    return getStandaloneRoot().getParentDirectory();  // $XDG_DATA_HOME or ~/.local/share
+}
+
+juce::File desktopEntryFile() { return xdgDataHome().getChildFile("applications/serum-finder.desktop"); }
+juce::File desktopIconFile() { return xdgDataHome().getChildFile("icons/hicolor/256x256/apps/serum-finder.png"); }
+
+// Desktop Entry spec: quote the Exec path and escape \ " ` $ inside it.
+juce::String desktopExecQuote(const juce::String& path)
+{
+    return "\"" + path.replace("\\", "\\\\").replace("\"", "\\\"").replace("`", "\\`").replace("$", "\\$") + "\"";
+}
 #endif
 
 // Copies the desktop app into place (and on Windows adds the shortcuts).
@@ -1255,7 +1421,39 @@ juce::String installDesktopApp(const DetectedEnv& env)
         return "desktop app not installed (" + err + ")";
     return "app in " + dir.getFullPathName();
 #else
-    return {};
+    const auto dir = desktopAppInstallDir();
+    if (!dir.createDirectory())
+        return "desktop app not installed (cannot create " + dir.getFullPathName() + ")";
+    const auto dst = dir.getChildFile(kDesktopAppName);
+    if (dst != env.desktopApp)
+    {
+        // A running executable cannot be overwritten (ETXTBSY) but can be unlinked; an open window keeps working.
+        dst.deleteFile();
+        if (!env.desktopApp.copyFileTo(dst))
+            return "desktop app not installed (copy to " + dir.getFullPathName() + " failed)";
+    }
+    dst.setExecutePermission(true);
+
+    const auto icon = desktopIconFile();
+    icon.getParentDirectory().createDirectory();
+    icon.replaceWithData(SFBinaryData::appicon_png, (size_t) SFBinaryData::appicon_pngSize);
+
+    const auto entry = desktopEntryFile();
+    entry.getParentDirectory().createDirectory();
+    juce::String text;
+    text << "[Desktop Entry]\n"
+         << "Type=Application\n"
+         << "Name=Serum Finder\n"
+         << "Comment=Find Serum presets by sound\n"
+         << "Exec=" << desktopExecQuote(dst.getFullPathName()) << "\n"
+         << "Path=" << dir.getFullPathName() << "\n"
+         << "Icon=" << icon.getFullPathName() << "\n"
+         << "Terminal=false\n"
+         << "Categories=AudioVideo;Audio;\n";
+    if (!entry.replaceWithText(text, false, false, "\n"))
+        return "desktop app in " + dir.getFullPathName() + " (no menu entry could be created)";
+    entry.setExecutePermission(true);
+    return "desktop app in your applications menu";
 #endif
 }
 
@@ -1287,7 +1485,13 @@ juce::String uninstallDesktopApp()
     }
     return {};
 #else
-    return {};
+    const auto dir = desktopAppInstallDir();
+    const bool hadAny = dir.exists() || desktopEntryFile().exists();
+    desktopEntryFile().deleteFile();
+    desktopIconFile().deleteFile();
+    if (dir.exists() && !dir.deleteRecursively())
+        return "Could not remove " + dir.getFullPathName() + "; delete it by hand.";
+    return hadAny ? juce::String("Removed the desktop app.") : juce::String();
 #endif
 }
 
@@ -1422,11 +1626,6 @@ bool performInstall(const DetectedEnv& env, const juce::File& targetVst3Dir, con
 {
     if (outInUse != nullptr)
         *outInUse = false;
-#if !JUCE_WINDOWS && !JUCE_MAC
-    juce::ignoreUnused(env, targetVst3Dir, captureVst3Dir, s1Plugin, s2Plugin, folders, allowDefenderCfa);
-    outMessage = "Install is only supported on Windows and macOS.";
-    return false;
-#else
     if (env.extractError.isNotEmpty())
     {
         outMessage = env.extractError;
@@ -1480,7 +1679,6 @@ bool performInstall(const DetectedEnv& env, const juce::File& targetVst3Dir, con
                  + (env.captureVst3.exists() ? juce::String() : u8(" \xc2\xb7 Serum Finder Capture not in this build"))
                  + u8(" \xc2\xb7 ") + installDesktopApp(env);
     return true;
-#endif
 }
 
 bool performUninstall(const juce::File& targetVst3Dir, const juce::File& captureVst3Dir, juce::String& outMessage,
@@ -1952,7 +2150,7 @@ public:
             }
             // fall through to Setup with the freshly installed Python
 #else
-            done(State::NoPython, {}, "Install Python 3.12 from your package manager or python.org, then press Check again.");
+            done(State::NoPython, {}, "Install Python 3.12 (3.10-3.14 work) and its venv module (python3-venv) with your package manager, then press Check again.");
             return;
 #endif
         }
@@ -2019,8 +2217,13 @@ public:
         emit("Installing components (numpy, librosa, torch, DawDreamer...). First time can take 5-15 minutes.");
         // --prefer-binary: newest releases of llvmlite / numba / cbor2 ship arm64-only macOS wheels, so on
         // Intel Macs pip would try (and fail) to compile them; take the newest version with a wheel instead.
-        const int code = runStreaming({ venvPython().getFullPathName(), "-X", "utf8", "-m", "pip", "install", "--disable-pip-version-check",
-                                        "--prefer-binary", "-r", projectRoot.getChildFile("requirements.txt").getFullPathName() });
+        juce::StringArray pipCmd { venvPython().getFullPathName(), "-X", "utf8", "-m", "pip", "install", "--disable-pip-version-check",
+                                   "--prefer-binary", "-r", projectRoot.getChildFile("requirements.txt").getFullPathName() };
+#if ! JUCE_WINDOWS && ! JUCE_MAC
+        // Linux: PyPI's torch wheel pulls ~3 GB of CUDA libraries; the backend runs on the CPU only.
+        pipCmd.addArray({ "--extra-index-url", "https://download.pytorch.org/whl/cpu" });
+#endif
+        const int code = runStreaming(pipCmd);
         if (threadShouldExit())
             return;
         const auto pipLastLine = lastLine;  // depsImport() emits its own status line
@@ -2433,9 +2636,12 @@ public:
                 show(primaryBtn, "Get Python 3.12", onDownload);
                 show(secondaryBtn, "Check again", onRecheck);
             }
-#else
+#elif JUCE_WINDOWS
             show(primaryBtn, "Install Python 3.12", onInstallPython);
             show(secondaryBtn, "Check again", onRecheck);
+#else
+            // Linux: Python comes from the distro's package manager; setup cannot install it.
+            show(primaryBtn, "Check again", onRecheck);
 #endif
         }
         else if (!busy && s == PythonEnvJob::State::Failed)
@@ -2479,8 +2685,10 @@ public:
                                        : (state == PythonEnvJob::State::NoPython
 #if JUCE_MAC
                                               ? "Install Python 3.12 via Homebrew or python.org, then press Check again."
-#else
+#elif JUCE_WINDOWS
                                               ? "Installs per-user, no admin needed. Or get it from python.org and press Check again."
+#else
+                                              ? "Install Python 3.12 (3.10-3.14 work) and its venv module (python3-venv) with your package manager, then press Check again."
 #endif
                                               : (state == PythonEnvJob::State::Ready ? "Python and all components found." : juce::String()));
         g.drawText(sub, t, juce::Justification::topLeft, true);
@@ -2549,9 +2757,13 @@ public:
 #if JUCE_MAC
         s1Row.onChange = [this] { choose(false, "Select Serum 1 (Serum.vst or Serum.vst3)", "*.vst;*.vst3", [this](juce::File f) { s1Row.setPath(f.getFullPathName()); }); };
         s2Row.onChange = [this] { choose(false, "Select Serum 2 (Serum2.vst3)", "*.vst3", [this](juce::File f) { s2Row.setPath(f.getFullPathName()); }); };
-#else
+#elif JUCE_WINDOWS
         s1Row.onChange = [this] { choose(false, "Select Serum 1 (Serum_x64.dll or Serum.vst3)", "*.dll;*.vst3", [this](juce::File f) { s1Row.setPath(f.getFullPathName()); }); };
         s2Row.onChange = [this] { choose(true, "Select the Serum2.vst3 folder", "*.vst3", [this](juce::File f) { s2Row.setPath(f.getFullPathName()); }); };
+#else
+        // yabridge wrappers: ~/.vst3/yabridge/Serum.vst3 (a folder) or ~/.vst/yabridge/Serum_x64.so
+        s1Row.onChange = [this] { choose(true, "Select Serum.vst3 (yabridge: ~/.vst3/yabridge)", "*.vst3", [this](juce::File f) { s1Row.setPath(f.getFullPathName()); }); };
+        s2Row.onChange = [this] { choose(true, "Select Serum2.vst3 (yabridge: ~/.vst3/yabridge)", "*.vst3", [this](juce::File f) { s2Row.setPath(f.getFullPathName()); }); };
 #endif
         vst3Row.onChange = [this] {
             choose(true, "Select the VST3 folder for Serum Finder (instrument)", {}, [this](juce::File f) {
@@ -3181,16 +3393,21 @@ public:
 #if JUCE_MAC
             "Open your DAW (Logic Pro, Ableton, FL Studio, Reaper, Cubase, etc.) and rescan plugins if needed.",
             "Load \"Serum Finder\" as an AU or VST3 instrument.",
-#else
+#elif JUCE_WINDOWS
             "Open your DAW (FL Studio, Ableton, Reaper, Cubase, Studio One, etc.) and scan for new VST3 plugins.",
             "Load \"Serum Finder\" as a VST3 instrument (e.g. Channel Rack or Instrument track).",
+#else
+            "Open your DAW (Bitwig, Reaper, Ardour, Renoise, etc.) and rescan VST3 plugins.",
+            "Load \"Serum Finder\" as a VST3 instrument on an instrument track.",
 #endif
             "Drop any sample into it and drag a matching preset straight into Serum.",
             "Sound in your mix? Put \"Serum Finder Capture\" on it and press Record.",
 #if JUCE_MAC
             "No DAW open? Start the Serum Finder app from Applications or Launchpad."
-#else
+#elif JUCE_WINDOWS
             "No DAW open? Start the Serum Finder app from the Desktop or the Start menu."
+#else
+            "No DAW open? Start Serum Finder from your applications menu."
 #endif
         };
         const int cardH = 36 + 38 * steps.size();

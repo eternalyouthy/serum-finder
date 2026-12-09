@@ -48,6 +48,16 @@ def available_memory_bytes() -> int | None:
             # Windows does not overcommit: allocations fail (MemoryError) once the commit limit
             # (RAM + page file) is used up, so respect both free RAM and remaining commit.
             return int(min(st.ullAvailPhys, st.ullAvailPageFile))
+        if sys.platform.startswith("linux"):
+            # SC_AVPHYS_PAGES is MemFree, which leaves out the reclaimable page cache and is often
+            # tiny on Linux; MemAvailable is the kernel's estimate of what new processes can use.
+            try:
+                with open("/proc/meminfo", encoding="ascii") as fh:
+                    for line in fh:
+                        if line.startswith("MemAvailable:"):
+                            return int(line.split()[1]) * 1024
+            except (OSError, ValueError, IndexError):
+                pass
         if hasattr(os, "sysconf"):
             page = int(os.sysconf("SC_PAGE_SIZE"))
             if "SC_AVPHYS_PAGES" in os.sysconf_names:
@@ -222,6 +232,25 @@ def _win32_known_documents_dir() -> Path | None:
     return None
 
 
+def _wine_documents_dirs() -> list[Path]:
+    """Documents folders inside the Wine prefix ($WINEPREFIX, ~/.wine) where Serum under yabridge keeps presets."""
+    prefixes: list[Path] = []
+    env_prefix = os.environ.get("WINEPREFIX", "").strip()
+    if env_prefix and os.path.isabs(env_prefix):
+        prefixes.append(Path(env_prefix))
+    prefixes.append(Path.home() / ".wine")
+    out: list[Path] = []
+    for prefix in prefixes:
+        users = prefix / "drive_c" / "users"
+        try:
+            user_dirs = sorted(d for d in users.iterdir() if d.is_dir())
+        except OSError:
+            continue
+        for d in user_dirs:
+            out.extend((d / "Documents", d / "My Documents"))
+    return out
+
+
 def _documents_candidates() -> list[Path]:
     """Candidate Documents directories in priority order (known folder, ~/Documents, OneDrive)."""
     candidates: list[Path] = []
@@ -233,6 +262,8 @@ def _documents_candidates() -> list[Path]:
         candidates.append(Path.home() / "OneDrive" / "Documents")
     else:
         candidates.append(Path.home() / "Documents")
+        if sys.platform.startswith("linux"):
+            candidates.extend(_wine_documents_dirs())
 
     unique: list[Path] = []
     seen: set[str] = set()
@@ -298,8 +329,19 @@ def detect_default_paths() -> dict[str, Any]:
             audio_plugs_usr / "VST3" / "Xfer" / "Serum2.vst3",
         ]
     else:
-        serum1_candidates = [Path.home() / ".vst3" / "Serum.vst3", Path("/usr/lib/vst3/Serum.vst3")]
-        serum2_candidates = [Path.home() / ".vst3" / "Serum2.vst3", Path("/usr/lib/vst3/Serum2.vst3")]
+        # Linux: Serum has no native build; yabridge (Wine) puts Linux VST3 wrappers in ~/.vst3/yabridge.
+        vst3_roots = [
+            Path.home() / ".vst3" / "yabridge",
+            Path.home() / ".vst3",
+            Path("/usr/local/lib/vst3"),
+            Path("/usr/lib/vst3"),
+        ]
+        serum1_candidates = [r / sub / "Serum.vst3" for r in vst3_roots for sub in ("", "Xfer", "Xfer Records")]
+        serum1_candidates += [
+            Path.home() / ".vst" / "yabridge" / "Serum_x64.so",
+            Path.home() / ".vst" / "yabridge" / "Xfer" / "Serum_x64.so",
+        ]
+        serum2_candidates = [r / sub / "Serum2.vst3" for r in vst3_roots for sub in ("", "Xfer", "Xfer Records")]
 
     serum1_plugin = next((p for p in serum1_candidates if p.exists()), None)
     serum2_plugin = next((p for p in serum2_candidates if p.exists()), None)

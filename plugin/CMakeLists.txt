@@ -294,4 +294,39 @@ elseif(APPLE)
             "$<TARGET_BUNDLE_CONTENT_DIR:SerumFinderSetup>/Resources/payload.zip"
         COMMENT "Embedding payload.zip into SerumFinderSetup.app/Contents/Resources"
     )
+else()
+    # Linux: the setup reads payload.zip from the folder it runs from (scripts/build_linux.sh tars both).
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    set(SF_PAYLOAD_ZIP "${CMAKE_CURRENT_BINARY_DIR}/payload.zip")
+    file(GLOB SF_PY_SRC_INPUTS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../src/*.py")
+    add_custom_target(SerumFinderPayload
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/Installer/pack_payload.py"
+            --repo-root "${CMAKE_CURRENT_SOURCE_DIR}/.."
+            --vst3-dir "$<TARGET_FILE_DIR:SerumFinder_VST3>/../.."
+            --capture-vst3-dir "$<TARGET_FILE_DIR:SerumFinderCapture_VST3>/../.."
+            --app-path "$<TARGET_FILE:SerumFinder_Standalone>"
+            --out-zip "${SF_PAYLOAD_ZIP}"
+        DEPENDS
+            SerumFinder_VST3
+            SerumFinderCapture_VST3
+            SerumFinder_Standalone
+            "${CMAKE_CURRENT_SOURCE_DIR}/Installer/pack_payload.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../models/timbre_encoder_v3.onnx"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../models/basic_pitch_nmp.onnx"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../config.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../server.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../index_library.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../requirements.txt"
+            ${SF_PY_SRC_INPUTS}
+        BYPRODUCTS "${SF_PAYLOAD_ZIP}"
+        COMMENT "Packing payload.zip for the Linux SerumFinderSetup"
+        VERBATIM
+    )
+    add_dependencies(SerumFinderSetup SerumFinderPayload)
+    add_custom_command(TARGET SerumFinderSetup POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${SF_PAYLOAD_ZIP}"
+            "$<TARGET_FILE_DIR:SerumFinderSetup>/payload.zip"
+        COMMENT "Copying payload.zip next to SerumFinderSetup"
+    )
 endif()

@@ -49,7 +49,7 @@ def main() -> int:
         "--app-path",
         type=Path,
         default=None,
-        help="Standalone desktop app: 'Serum Finder.exe' (Windows) or the 'Serum Finder.app' bundle (macOS)",
+        help="Standalone desktop app: 'Serum Finder.exe' (Windows), the 'Serum Finder.app' bundle (macOS) or 'Serum Finder' (Linux)",
     )
     ap.add_argument("--out-zip", type=Path, required=True)
     ap.add_argument("--out-rc", type=Path, default=None)
@@ -85,7 +85,9 @@ def main() -> int:
         if app.is_dir():
             _collect_bundle_entries(app, "Serum Finder.app", entries)
         elif app.is_file():
-            entries.append(("Serum Finder.exe", app.read_bytes(), 0o755))
+            # "Serum Finder.exe" on Windows, plain "Serum Finder" (ELF) on Linux
+            app_name = "Serum Finder.exe" if app.suffix.lower() == ".exe" else "Serum Finder"
+            entries.append((app_name, app.read_bytes(), 0o755))
         else:
             raise FileNotFoundError(f"Missing standalone app: {app}")
 

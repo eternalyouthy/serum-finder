@@ -1,4 +1,4 @@
-name: Build Installers (Windows & macOS)
+name: Build Installers (Windows, macOS & Linux)
 
 on:
   workflow_dispatch:
@@ -14,6 +14,7 @@ on:
       - "index_library.py"
       - "requirements.txt"
       - "scripts/build_macos.sh"
+      - "scripts/build_linux.sh"
       - "scripts/validate_macos_plugins.sh"
       - "scripts/smoke_backend.sh"
       - ".github/workflows/build-installers.yml"
@@ -29,6 +30,7 @@ on:
       - "index_library.py"
       - "requirements.txt"
       - "scripts/build_macos.sh"
+      - "scripts/build_linux.sh"
       - "scripts/validate_macos_plugins.sh"
       - "scripts/smoke_backend.sh"
       - ".github/workflows/build-installers.yml"
@@ -136,10 +138,111 @@ jobs:
             dist/macos/Serum Finder Capture.vst3
             dist/macos/Serum Finder Capture.component
 
+  # Experimental Linux build (x86_64). Serum itself runs there only through yabridge / Wine.
+  # Ubuntu 22.04 = glibc 2.35, so the binaries also run on newer distros.
+  build-linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build xvfb file unzip \
+            libasound2-dev libjack-jackd2-dev libfreetype6-dev libfontconfig1-dev \
+            libx11-dev libxcomposite-dev libxcursor-dev libxext-dev libxinerama-dev \
+            libxrandr-dev libxrender-dev libglu1-mesa-dev mesa-common-dev
+
+      - name: Build VST3s, desktop app and SerumFinderSetup, pack tarball
+        run: bash scripts/build_linux.sh
+
+      # Loads both VST3s like a DAW (opens the editor on a virtual X display, runs audio).
+      - name: Validate VST3s (pluginval)
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o /tmp/pluginval.zip \
+            https://github.com/Tracktion/pluginval/releases/download/v1.0.4/pluginval_Linux.zip
+          unzip -q -o /tmp/pluginval.zip -d /tmp/pluginval
+          chmod +x /tmp/pluginval/pluginval
+          mkdir -p dist/validation-logs
+          for plugin in "dist/linux/Serum Finder.vst3" "dist/linux/Serum Finder Capture.vst3"; do
+            name="$(basename "$plugin" .vst3)"
+            out="dist/validation-logs/pluginval-${name// /-}"
+            mkdir -p "$out"
+            echo "==> pluginval ${name}"
+            if ! xvfb-run -a /tmp/pluginval/pluginval --strictness-level 5 --validate-in-process \
+                --timeout-ms 600000 --output-dir "$out" --validate "$plugin" >"${out}/console.txt" 2>&1; then
+              tail -n 80 "${out}/console.txt"
+              echo "pluginval failed for ${name}" >&2
+              exit 1
+            fi
+            echo "    passed"
+          done
+
+      # Starts the wizard from the tarball with a throwaway HOME: it must stay up and unpack payload.zip.
+      - name: Setup starts on a virtual display
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          tar -C /tmp -xzf dist/linux/SerumFinder-Linux-x86_64.tar.gz
+          export HOME=/tmp/sf-setup-home
+          unset XDG_DATA_HOME XDG_CONFIG_HOME
+          mkdir -p "$HOME"
+          # Not from the checkout: setup uses a repo root in its working directory instead of payload.zip.
+          cd "$HOME"
+          xvfb-run -a /tmp/SerumFinder-Linux/SerumFinderSetup >/tmp/setup.log 2>&1 &
+          pid=$!
+          sleep 20
+          if ! kill -0 "$pid" 2>/dev/null; then
+            cat /tmp/setup.log
+            echo "SerumFinderSetup exited during startup" >&2
+            exit 1
+          fi
+          pkill -f SerumFinderSetup || true
+          root="$HOME/.local/share/SerumFinder"
+          test -f "$root/server.py"
+          test -d "$root/Serum Finder.vst3"
+          test -x "$root/Serum Finder"
+          test -x "$root/Serum Finder.vst3/Contents/x86_64-linux/Serum Finder.so"
+          echo "Setup started and unpacked its payload to $root"
+
+      - name: Backend smoke test (pip install with CPU torch, imports, /health)
+        timeout-minutes: 30
+        env:
+          INTEL_PYTHONS: ""
+          PIP_EXTRA_INDEX_URL: https://download.pytorch.org/whl/cpu
+        run: bash scripts/smoke_backend.sh
+
+      - name: Upload validation logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SerumFinder-Linux-validation-logs
+          path: dist/validation-logs
+          if-no-files-found: ignore
+
+      - name: Upload Linux tarball artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SerumFinder-Linux
+          path: dist/linux/SerumFinder-Linux-x86_64.tar.gz
+
   publish-release:
-    needs: [build-windows, build-macos]
+    needs: [build-windows, build-macos, build-linux]
     runs-on: ubuntu-latest
-    if: github.event_name != 'pull_request'
+    # Windows and macOS must pass; the experimental Linux build is attached only when it passed.
+    # A manual run on another branch only builds: never publish `latest` from a branch.
+    if: >-
+      always() && github.event_name != 'pull_request'
+      && needs.build-windows.result == 'success' && needs.build-macos.result == 'success'
+      && (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main')
     steps:
       - name: Download build artifacts
         uses: actions/download-artifact@v4
@@ -152,11 +255,12 @@ jobs:
           test -f release-assets/SerumFinderSetup.exe
           test -f release-assets/SerumFinderSetup-macOS.dmg
           ls -lh release-assets/SerumFinderSetup.exe release-assets/SerumFinderSetup-macOS.dmg
+          ls -lh release-assets/SerumFinder-Linux-x86_64.tar.gz || echo "No Linux tarball (Linux build failed); publishing without it."
 
       # action-gh-release only sets the commit when it creates the tag, so an existing
       # `latest` tag (and the release's "Source code" archives) would stay on an old commit.
       - name: Move rolling latest tag to this commit
-        if: github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -167,7 +271,7 @@ jobs:
           fi
 
       - name: Publish rolling latest release
-        if: github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
@@ -178,9 +282,11 @@ jobs:
 
             - **Windows (x64):** `SerumFinderSetup.exe`
             - **macOS (Universal `arm64` + `x86_64`):** `SerumFinderSetup-macOS.dmg` (the build is not notarized: after copying `SerumFinderSetup.app` to Applications, run `xattr -cr /Applications/SerumFinderSetup.app` in Terminal before the first launch; this is required on macOS 26 Tahoe, where right-click -> Open no longer works)
+            - **Linux (x86_64, experimental):** `SerumFinder-Linux-x86_64.tar.gz` (extract, run `./SerumFinderSetup`; Serum must run through yabridge / Wine, see `README-Linux.txt` inside)
           files: |
             release-assets/SerumFinderSetup.exe
             release-assets/SerumFinderSetup-macOS.dmg
+            release-assets/SerumFinder-Linux-x86_64.tar.gz
 
       - name: Attach installers to tagged/published release
         if: github.event_name == 'release' || startsWith(github.ref, 'refs/tags/v')
@@ -189,3 +295,4 @@ jobs:
           files: |
             release-assets/SerumFinderSetup.exe
             release-assets/SerumFinderSetup-macOS.dmg
+            release-assets/SerumFinder-Linux-x86_64.tar.gz
