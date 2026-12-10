@@ -249,7 +249,7 @@ struct StartupInfo
     double updatedSec { 0.0 };
 };
 
-juce::File startupFile() { return BackendClient::getAppDataDir().getChildFile("startup.json"); }
+juce::File startupFile() { return BackendClient::getRuntimeDir().getChildFile("startup.json"); }
 
 StartupInfo readStartupInfo()
 {
@@ -397,7 +397,112 @@ juce::String detailFrom(const juce::var& resp, const juce::String& fallback)
 }
 } // namespace
 
+namespace
+{
+constexpr int kInstalledPort = 8765;
+constexpr int kDevPort = 8766;  // config.py DEV_BACKEND_PORT
+
+bool isSourceCheckout(const juce::File& dir)
+{
+    return dir.getChildFile("server.py").existsAsFile()
+           && dir.getChildFile("plugin").getChildFile("CMakeLists.txt").existsAsFile();
+}
+
+// The source checkout this binary was built in (.../plugin/build/..., or the local test bundle in
+// the checkout root), else an empty File. currentExecutableFile is the plugin module itself.
+juce::File sourceCheckoutRoot()
+{
+    static const juce::File root = [] {
+        auto dir = juce::File::getSpecialLocation(juce::File::currentExecutableFile);
+        for (int i = 0; i < 12; ++i)
+        {
+            const auto parent = dir.getParentDirectory();
+            if (parent == dir)
+                break;
+            dir = parent;
+            if (isSourceCheckout(dir))
+                return dir;
+        }
+        return juce::File();
+    }();
+    return root;
+}
+
+// Where SerumFinderSetup puts the backend (same as getStandaloneRoot() in Installer/Main.cpp)
+juce::File defaultInstallRoot()
+{
+#if JUCE_WINDOWS
+    const auto local = juce::SystemStats::getEnvironmentVariable("LOCALAPPDATA", {});
+    if (juce::File::isAbsolutePath(local))
+        return juce::File(local).getChildFile("SerumFinder");
+    return juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
+        .getSiblingFile("Local")
+        .getChildFile("SerumFinder");
+#elif JUCE_MAC
+    return BackendClient::getAppDataDir();
+#else
+    const auto xdgData = juce::SystemStats::getEnvironmentVariable("XDG_DATA_HOME", {});
+    const auto base = juce::File::isAbsolutePath(xdgData)
+        ? juce::File(xdgData)
+        : juce::File::getSpecialLocation(juce::File::userHomeDirectory).getChildFile(".local/share");
+    return base.getChildFile("SerumFinder");
+#endif
+}
+
+juce::File venvPython(const juce::File& root, bool windowless)
+{
+#if JUCE_WINDOWS
+    auto scripts = root.getChildFile(".venv").getChildFile("Scripts");
+    if (windowless && scripts.getChildFile("pythonw.exe").existsAsFile())
+        return scripts.getChildFile("pythonw.exe");
+    return scripts.getChildFile("python.exe");
+#else
+    juce::ignoreUnused(windowless);
+    auto py3 = root.getChildFile(".venv/bin/python3");
+    return py3.existsAsFile() ? py3 : root.getChildFile(".venv/bin/python");
+#endif
+}
+
+// What backend.json would say for this root, for when it is missing or names another copy
+BackendDiscovery discoveryFor(const juce::File& root, bool dev)
+{
+    BackendDiscovery info;
+    info.baseUrl = "http://127.0.0.1:" + juce::String(dev ? kDevPort : kInstalledPort);
+    info.projectRoot = root.getFullPathName();
+    info.pythonExe = venvPython(root, false).getFullPathName();
+    info.pythonwExe = venvPython(root, true).getFullPathName();
+    info.serverScript = root.getChildFile("server.py").getFullPathName();
+    return info;
+}
+
+bool sameDir(const juce::String& a, const juce::File& b)
+{
+    return juce::File::isAbsolutePath(a) && juce::File(a) == b;
+}
+} // namespace
+
 BackendClient::BackendClient() = default;
+
+juce::File BackendClient::getRuntimeDir()
+{
+    return sourceCheckoutRoot() != juce::File() ? getAppDataDir().getChildFile("dev") : getAppDataDir();
+}
+
+juce::File BackendClient::getOwnProjectRoot()
+{
+    if (const auto dev = sourceCheckoutRoot(); dev != juce::File())
+        return dev;
+    // Written by SerumFinderSetup on every install: the one folder this install's backend lives in
+    const auto rec = juce::JSON::parse(getAppDataDir().getChildFile("install.json"));
+    const auto recorded = rec.getProperty("project_root", juce::var()).toString();
+    if (juce::File::isAbsolutePath(recorded) && juce::File(recorded).getChildFile("server.py").existsAsFile()
+        && !isSourceCheckout(juce::File(recorded)))
+        return juce::File(recorded);
+    const auto standard = defaultInstallRoot();
+    if (standard.getChildFile("server.py").existsAsFile())
+        return standard;
+    return {};
+}
 
 juce::File BackendClient::getAppDataDir()
 {
@@ -410,13 +515,13 @@ juce::File BackendClient::getAppDataDir()
 
 juce::File BackendClient::getLogFile()
 {
-    return getAppDataDir().getChildFile("server.log");
+    return getRuntimeDir().getChildFile("server.log");
 }
 
 BackendDiscovery BackendClient::loadDiscovery() const
 {
     BackendDiscovery info;
-    auto discoveryFile = getAppDataDir().getChildFile("backend.json");
+    auto discoveryFile = getRuntimeDir().getChildFile("backend.json");
 
     if (discoveryFile.existsAsFile())
     {
@@ -433,6 +538,21 @@ BackendDiscovery BackendClient::loadDiscovery() const
             info.serverScript = obj->getProperty("server_script").toString();
             info.pythonArch = obj->getProperty("python_arch").toString();
         }
+    }
+
+    // Only ever our own copy's backend. backend.json is shared by every copy that ran on this
+    // machine: an older source checkout or an old installer pointed it at a checkout, and the
+    // installed plugin then used that checkout's index without a word.
+    const bool dev = sourceCheckoutRoot() != juce::File();
+    const auto own = getOwnProjectRoot();
+    if (own != juce::File())
+    {
+        if (!sameDir(info.projectRoot, own))
+            info = discoveryFor(own, dev);
+    }
+    else if (!dev && juce::File::isAbsolutePath(info.projectRoot) && isSourceCheckout(juce::File(info.projectRoot)))
+    {
+        info = BackendDiscovery {};  // installed, but backend.json names a checkout: never use it
     }
     return info;
 }
@@ -482,7 +602,14 @@ bool BackendClient::httpPostJson(const juce::String& endpoint, const juce::var& 
 
 bool BackendClient::checkHealth(juce::var& outJson) const
 {
-    return httpGetJson("/health", outJson, 1500);
+    if (!httpGetJson("/health", outJson, 1500))
+        return false;
+    // Another copy's backend on our port (it reports its folder; older backends do not): not ours,
+    // so not online. Launching ours then fails with "port in use" instead of silently using the
+    // other copy's index.
+    const auto root = outJson.getProperty("project_root", juce::var()).toString();
+    const auto own = getOwnProjectRoot();
+    return root.isEmpty() || own == juce::File() || sameDir(root, own);
 }
 
 BackendStatus BackendClient::pollStatus()
@@ -642,12 +769,12 @@ bool BackendClient::launchServerLocked()
         return false;
     };
 
-    const auto discoveryFile = getAppDataDir().getChildFile("backend.json");
-    if (!discoveryFile.existsAsFile())
-        return fail("backend not installed",
-                    "Missing " + discoveryFile.getFullPathName() + ".\nRun the Serum Finder installer again.", true);
-
     auto disc = loadDiscovery();
+    if (disc.serverScript.isEmpty())
+        return fail("backend not installed",
+                    "No Serum Finder backend found for this plugin (" + getRuntimeDir().getChildFile("backend.json").getFullPathName()
+                        + ").\nRun the Serum Finder installer again.",
+                    true);
     const juce::String exe = disc.pythonwExe.isNotEmpty() ? disc.pythonwExe : disc.pythonExe;
     if (exe.isEmpty() || !juce::File(exe).existsAsFile())
         return fail("Python not found",

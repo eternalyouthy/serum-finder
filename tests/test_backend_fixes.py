@@ -972,7 +972,7 @@ class TestBugFixes(unittest.TestCase):
                 srv.sys.stderr = None
                 # _redirect_stdio_to_log also points fds 1/2 and faulthandler at the log:
                 # keep those on the test runner's console.
-                with mock.patch.object(srv, "_app_data_dir", return_value=log_dir),                         mock.patch.object(srv.os, "dup2"),                         mock.patch("faulthandler.enable"):
+                with mock.patch.object(srv, "_runtime_dir", return_value=log_dir),                         mock.patch.object(srv.os, "dup2"),                         mock.patch("faulthandler.enable"):
                     srv._redirect_stdio_to_log()
                 self.assertTrue((log_dir / "server.log.1").is_file())
                 self.assertEqual((log_dir / "server.log.1").stat().st_size, 2048)

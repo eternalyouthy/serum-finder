@@ -16,6 +16,13 @@ from dotenv import load_dotenv
 PROJECT_ROOT = Path(__file__).resolve().parent
 DEFAULT_CONFIG_PATH = PROJECT_ROOT / "config.json"
 
+# A source checkout (it has the plugin sources; an installed copy never does) runs its own backend
+# next to an installed one: its own port and runtime files (backend.json, startup.json,
+# server.log in a "dev" subfolder), so an installed plugin never talks to it or its index.
+IS_SOURCE_CHECKOUT = (PROJECT_ROOT / "plugin" / "CMakeLists.txt").is_file()
+INSTALLED_BACKEND_PORT = 8765
+DEV_BACKEND_PORT = 8766
+
 # Peak RAM of one render worker (Python + librosa/scipy + DawDreamer + a loaded Serum 1/2 instance)
 # before the indexer has measured a real one, and the least to leave free for the OS, the DAW and
 # the indexer's own CLAP/timbre models. Workers report their real peak (src/render_worker.py) and
@@ -690,6 +697,8 @@ def load_config(config_path: Path | None = None, auto_detect_if_empty: bool = Tr
         cfg.sample_rate = int(os.environ["SERUM_SAMPLE_RATE"])
     if os.getenv("CLAP_MODEL"):
         cfg.clap_model = os.environ["CLAP_MODEL"].strip()
+    if IS_SOURCE_CHECKOUT and cfg.backend_port == INSTALLED_BACKEND_PORT:
+        cfg.backend_port = DEV_BACKEND_PORT  # 8765 belongs to the installed copy
     if os.getenv("SERUM_FINDER_HOST"):
         cfg.backend_host = os.environ["SERUM_FINDER_HOST"].strip()
     if os.getenv("SERUM_FINDER_PORT"):

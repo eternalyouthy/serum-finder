@@ -66,8 +66,15 @@ public:
     // a fresh one, resetting the automatic-restart budget. Blocks for up to a few seconds.
     void forceRestart();
 
+    // User data shared by every copy (History, Recordings, ui.json)
     static juce::File getAppDataDir();
+    // This copy's backend files (backend.json, startup.json, server.log): the app data folder for
+    // an installed plugin, its "dev" subfolder for a build inside a source checkout.
+    static juce::File getRuntimeDir();
     static juce::File getLogFile();
+    // The folder whose backend (server.py, config.json, index) this plugin uses: its own install,
+    // or the source checkout it was built in. Empty when it cannot be told.
+    static juce::File getOwnProjectRoot();
 
     bool getConfig(juce::var& outJson) const;
     bool detectPaths(juce::var& outJson) const;

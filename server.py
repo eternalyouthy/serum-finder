@@ -19,6 +19,17 @@ def _app_data_dir() -> Path:
     return Path.home() / ".config" / "SerumFinder"
 
 
+# Same test as config.IS_SOURCE_CHECKOUT (config is not imported yet when logging starts)
+_SOURCE_CHECKOUT = (Path(__file__).resolve().parent / "plugin" / "CMakeLists.txt").is_file()
+
+
+def _runtime_dir() -> Path:
+    """backend.json, startup.json and server.log. A source checkout keeps its own in "dev", so the
+    installed plugin never finds (or launches, or kills) the checkout's backend instead of its own."""
+    base = _app_data_dir()
+    return base / "dev" if _SOURCE_CHECKOUT else base
+
+
 _MAX_SERVER_LOG_BYTES = 5 * 1024 * 1024  # 5 MB
 
 
@@ -54,7 +65,7 @@ def _redirect_stdio_to_log() -> None:
     """
     if "--log-to-file" not in sys.argv[1:] and not _stdio_is_discarded():
         return
-    log_dir = _app_data_dir()
+    log_dir = _runtime_dir()
     log_dir.mkdir(parents=True, exist_ok=True)
     log_path = log_dir / "server.log"
     try:
@@ -96,7 +107,7 @@ def _write_startup_status(stage: str, error: str = "") -> None:
     try:
         import json as _json
 
-        base_dir = _app_data_dir()
+        base_dir = _runtime_dir()
         base_dir.mkdir(parents=True, exist_ok=True)
         payload = {
             "pid": os.getpid(),
@@ -270,8 +281,9 @@ async def _unhandled_exception_handler(request: Request, exc: Exception) -> JSON
 
 
 def write_backend_discovery_file(cfg: AppConfig) -> None:
-    """Publish backend location and python executables to %APPDATA%/SerumFinder/backend.json."""
-    base_dir = _app_data_dir()
+    """Publish backend location and python executables to %APPDATA%/SerumFinder/backend.json
+    (a source checkout: SerumFinder/dev/backend.json, see _runtime_dir)."""
+    base_dir = _runtime_dir()
     base_dir.mkdir(parents=True, exist_ok=True)
     py_exe = Path(sys.executable)
     if py_exe.name.lower() == "pythonw.exe" and py_exe.with_name("python.exe").is_file():
@@ -442,6 +454,8 @@ def health() -> dict[str, Any]:
         "serum2_count": stats["serum2"],
         "model_loaded": _embedder.is_loaded,
         "indexing": indexing,
+        # The plugin checks it: a backend of another copy on our port is never used
+        "project_root": str(PROJECT_ROOT),
     }
 
 

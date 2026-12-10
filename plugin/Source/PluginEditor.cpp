@@ -1551,7 +1551,7 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
         if (log.existsAsFile())
             log.revealToUser();
         else
-            BackendClient::getAppDataDir().revealToUser();
+            BackendClient::getRuntimeDir().revealToUser();
     };
     statusLabel.addMouseListener(&statusClickListener, false);
 

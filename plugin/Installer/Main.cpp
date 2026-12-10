@@ -372,19 +372,26 @@ bool extractEmbeddedPayloadIfNeeded(const juce::File& targetDir, juce::String& o
 
 juce::File findProjectRoot(juce::String& outExtractError)
 {
-    auto dir = juce::File::getSpecialLocation(juce::File::currentExecutableFile).getParentDirectory();
-    for (int i = 0; i < 8; ++i)
+    // Always the normal install folder, from the embedded payload, also when this Setup runs from
+    // a source checkout (the local test build in the project root, plugin/build). Installing
+    // "onto" the checkout made the installed plugin use the checkout's backend and index.
+    // Developers who want that ask for it: SerumFinderSetup --dev-root.
+    if (juce::JUCEApplicationBase::getCommandLineParameterArray().contains("--dev-root"))
     {
-        if (isRepoRoot(dir))
-            return dir;
-        auto parent = dir.getParentDirectory();
-        if (parent == dir)
-            break;
-        dir = parent;
+        auto dir = juce::File::getSpecialLocation(juce::File::currentExecutableFile).getParentDirectory();
+        for (int i = 0; i < 8; ++i)
+        {
+            if (isRepoRoot(dir))
+                return dir;
+            auto parent = dir.getParentDirectory();
+            if (parent == dir)
+                break;
+            dir = parent;
+        }
+        auto cwd = juce::File::getCurrentWorkingDirectory();
+        if (isRepoRoot(cwd))
+            return cwd;
     }
-    auto cwd = juce::File::getCurrentWorkingDirectory();
-    if (isRepoRoot(cwd))
-        return cwd;
 
     auto standalone = getStandaloneRoot();
     extractEmbeddedPayloadIfNeeded(standalone, outExtractError);
@@ -1627,6 +1634,22 @@ void saveCaptureDir(const juce::File& dir)
     f.replaceWithText(juce::JSON::toString(v, false));
 }
 
+// The folder this install's backend lives in. The plugin uses only this one (BackendClient::
+// getOwnProjectRoot), whatever another copy (a source checkout) wrote to backend.json.
+void saveInstallRoot(const juce::File& projectRoot)
+{
+    if (isRepoRoot(projectRoot) && projectRoot.getChildFile("plugin/CMakeLists.txt").existsAsFile())
+        return;  // --dev-root: a checkout is never recorded as the install
+    auto f = installSettingsFile();
+    f.getParentDirectory().createDirectory();
+    auto v = juce::JSON::parse(f);
+    auto* obj = v.getDynamicObject();
+    if (obj == nullptr)
+        v = juce::var(obj = new juce::DynamicObject());
+    obj->setProperty("project_root", projectRoot.getFullPathName());
+    f.replaceWithText(juce::JSON::toString(v, false));
+}
+
 // One folder: bundles to remove first, then bundles to copy in.
 struct BundleJob
 {
@@ -1752,6 +1775,7 @@ bool performInstall(const DetectedEnv& env, const juce::File& targetVst3Dir, con
         outMessage = err;
         return false;
     }
+    saveInstallRoot(env.projectRoot);
     // The plugin restarts the backend on demand, now from this build's server.py.
     stopBackendProcesses(env.projectRoot);
 
