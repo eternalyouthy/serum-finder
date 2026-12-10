@@ -3423,12 +3423,11 @@ public:
         // Speed: label left of the buttons, effect + live worker count below them
         g.setColour(p.text);
         g.setFont(uiFont(14.0f, true));
-        g.drawText(tr("Indexing speed"), speedLabelArea.withHeight(20), juce::Justification::centredLeft);
+        g.drawText(tr("Indexing speed"), speedLabelArea, juce::Justification::centredLeft);
         g.setColour(p.muted);
-        g.setFont(uiFont(11.5f));
-        g.drawFittedText(tr("affects whether you can use your PC meanwhile"),
-                         speedLabelArea.withTrimmedTop(20).withHeight(30).withTrimmedRight(10),
-                         juce::Justification::topLeft, 2, 1.0f);
+        g.setFont(uiFont(13.0f));
+        g.drawText(u8("\xe2\x80\x94 ") + tr("affects whether you can use your PC meanwhile"), speedHintArea,
+                   juce::Justification::centredLeft, true);
         juce::String caption = IndexSpeed::effect(speed);
         const bool halted = paused || pausing;
         if (!halted && waitingForSpeed)
@@ -3437,7 +3436,7 @@ public:
             caption << u8(" \xc2\xb7 ") << trf("now {0} parallel workers", { juce::String(last.workers) });
         g.setColour(p.muted);
         g.setFont(uiFont(12.5f));
-        g.drawText(caption, speedCaptionArea, juce::Justification::centredLeft, true);
+        g.drawText(caption, speedCaptionArea, juce::Justification::centred, true);
 
         // Banner
         auto banner = bannerArea;
@@ -3545,29 +3544,31 @@ public:
         laterBtn.setBounds(footer.removeFromLeft(juce::jmax(220, laterBtn.getBestWidthForHeight(28) + 20)).reduced(0, 8));
 
         titleArea = r.removeFromTop(34);
-        descArea = r.removeFromTop(44);
-        r.removeFromTop(8);
+        descArea = r.removeFromTop(42);
+        r.removeFromTop(6);
 
-        auto speedRow = r.removeFromTop(32);
-        speedRow.removeFromRight(38);  // room for the "i" button right after the speed buttons
-        const int labelW = juce::jmax(150, (int) uiFont(14.0f, true).getStringWidthFloat(tr("Indexing speed")) + 16);
-        speedLabelArea = speedRow.removeFromLeft(labelW).withHeight(54);  // label + 2-line hint under it
-        int wanted[3], sum = 0;
-        for (int i = 0; i < 3; ++i)
-            sum += (wanted[i] = juce::jmax(118, speedBtns[i].getBestWidthForHeight(32) + 28));
-        const float squeeze = juce::jmin(1.0f, (float) (speedRow.getWidth() - 12) / (float) sum);
+        // "Indexing speed (i) - hint" on one line, then three equal buttons across the full width
+        auto speedTitle = r.removeFromTop(24);
+        const int labelW = (int) std::ceil(uiFont(14.0f, true).getStringWidthFloat(tr("Indexing speed"))) + 8;
+        speedLabelArea = speedTitle.removeFromLeft(labelW);
+        infoBtn.setBounds(speedTitle.removeFromLeft(26).withSizeKeepingCentre(24, 24));
+        speedTitle.removeFromLeft(8);
+        speedHintArea = speedTitle;
+        r.removeFromTop(8);
+        auto speedRow = r.removeFromTop(34);
+        const int gap = 8;
+        const int btnW = (speedRow.getWidth() - gap * 2) / 3;
         for (int i = 0; i < 3; ++i)
         {
-            speedBtns[i].setBounds(speedRow.removeFromLeft((int) (wanted[i] * squeeze)));
-            speedRow.removeFromLeft(6);
+            speedBtns[i].setBounds(i < 2 ? speedRow.removeFromLeft(btnW) : speedRow);
+            speedRow.removeFromLeft(gap);
         }
-        infoBtn.setBounds(speedRow.removeFromLeft(34).withSizeKeepingCentre(28, 28));
         r.removeFromTop(4);
-        speedCaptionArea = r.removeFromTop(18).withTrimmedLeft(speedLabelArea.getWidth());
-        r.removeFromTop(12);
+        speedCaptionArea = r.removeFromTop(18);
+        r.removeFromTop(10);
 
-        bannerArea = r.removeFromTop(74);
-        r.removeFromTop(14);
+        bannerArea = r.removeFromTop(68);
+        r.removeFromTop(12);
         checklistArea = r.removeFromTop(kRowH * 3);
         r.removeFromTop(12);
         progressBar.setBounds(r.removeFromTop(10));
@@ -3594,14 +3595,14 @@ private:
         resized();
     }
 
-    static constexpr int kRowH = 44;
+    static constexpr int kRowH = 42;
     juce::ProgressBar progressBar { progress };
     juce::TextButton pauseBtn, skipBtn, laterBtn;
     juce::TextButton speedBtns[3];
     InfoButton infoBtn;
     IndexRunner::Progress last;
     juce::String installedTo, etaText, errorText, speed { "high" };
-    juce::Rectangle<int> titleArea, descArea, speedLabelArea, speedCaptionArea, bannerArea, checklistArea, infoArea,
+    juce::Rectangle<int> titleArea, descArea, speedLabelArea, speedHintArea, speedCaptionArea, bannerArea, checklistArea, infoArea,
         currentArea, statusArea;
     bool paused = false, pausing = false, waitingForSpeed = false;
 };
