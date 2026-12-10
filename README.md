@@ -219,6 +219,12 @@ It listens on `127.0.0.1:8765`. `config.example.json` lists the settings.
 | `plugin/Resources/` | Logo, app icon and fonts |
 | `data/` | Index, previews and benchmark output (not in git) |
 
+## Thanks
+
+Thanks to [YukiYuziriha](https://github.com/YukiYuziriha) for the ideas behind three features:
+recording the computer's own audio (desktop capture), dropping a Serum preset to search with it
+just like a sample, and the search history.
+
 ## License
 
 Serum Finder is licensed under the [GNU AGPL v3](LICENSE). The Unbounded typeface used in the logo
