@@ -351,7 +351,10 @@ private:
     void applyBackendStatus(const BackendStatus& st);
     void restartBackendAsync();
     void layoutHeader();
-    void loadSampleFile(const juce::File& file, bool autoSearch, const QueryOrigin& origin = {});
+    // Not a "= {}" default argument: clang / gcc reject one of a nested type with default member
+    // initializers inside its enclosing class (MSVC accepts it; the macOS / Linux builds failed).
+    void loadSampleFile(const juce::File& file, bool autoSearch) { loadSampleFile(file, autoSearch, QueryOrigin {}); }
+    void loadSampleFile(const juce::File& file, bool autoSearch, const QueryOrigin& origin);
     // A dropped Serum preset: the backend renders it to a WAV, which is then searched like a sample.
     void loadPresetFile(const juce::File& presetFile);
     void showHistory(bool shouldShow);
