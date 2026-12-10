@@ -7,6 +7,7 @@ import collections
 import contextlib
 import gc
 import hashlib
+import itertools
 import json
 import os
 import queue
@@ -24,7 +25,17 @@ from typing import Any, Callable, Iterator
 
 import numpy as np
 
-from config import PROJECT_ROOT, AppConfig, atomic_replace, available_memory_bytes, load_config, norm_path_key
+from config import (
+    PROJECT_ROOT,
+    RENDER_WORKER_MEM_BYTES,
+    RENDER_WORKER_MEM_BYTES_BY_SYNTH,
+    AppConfig,
+    atomic_replace,
+    available_memory_bytes,
+    load_config,
+    norm_path_key,
+    read_indexing_speed,
+)
 from src.duplicates import compute_preset_hashes, group_duplicates
 from src.embedder import ClapEmbedder, InvalidAudioError, load_and_preprocess_audio
 from src.features import ANCHOR_NOTES, FEATURE_DIM, FEATURE_VERSION, TIMBRE_DIM
@@ -47,10 +58,13 @@ _CRASH_EXIT_NAMES = {
 _MID_RUN_EXPORT_INTERVAL_SEC = 30.0
 _MAX_OOM_RETRIES = 3
 _OOM_BACKOFF_SEC = 3.0
+# Largest peak memory a render worker reported (bytes), kept so the next run starts sized by it.
+_WORKER_PEAK_META_KEY = "render_worker_peak_bytes"
 _OUT_OF_MEMORY_HELP = (
     "Out of memory: the computer ran out of RAM while indexing. Close other programs "
     "(browser, DAW) and press Resume; indexing continues where it stopped. If it happens again, "
-    'set "render_workers": 2 in config.json or enlarge the Windows page file.'
+    'choose the "Half" indexing speed in Setup, set "render_workers": 2 in config.json or enlarge '
+    "the Windows page file."
 )
 
 
@@ -216,6 +230,8 @@ class PresetIndexer:
         self.anchor_dir = self.config.cache_dir / "_anchors"
         self.db_path = self.config.index_dir / "presets.db"
         self._last_scan_stats: dict[str, int] = {"added": 0, "modified": 0, "removed": 0, "renamed": 0}
+        self._worker_peak_lock = threading.Lock()
+        self._worker_peak_bytes: dict[str, int] = {}  # synth -> largest peak memory a render worker reported
         if self.read_only:
             self.embedder = embedder
             self.timbre = timbre
@@ -914,6 +930,7 @@ class PresetIndexer:
                             progress_cb({**self.get_counts(), "log": err_msg})
                         break
                     if ev == "item":
+                        self._note_worker_peak(synth_kind, msg.get("peak_mem"))
                         cur_item = items[idx]
                         st = msg.get("status", "failed")
                         if st == "rendered":
@@ -1195,6 +1212,48 @@ class PresetIndexer:
             if left:
                 out.append((synth_kind, left))
         return out
+
+    def _note_worker_peak(self, synth_kind: str, value: Any) -> None:
+        """Remember the largest peak memory a render worker of this synth reported (bytes)."""
+        try:
+            peak = int(value or 0)
+        except (TypeError, ValueError):
+            return
+        if peak <= 0:
+            return
+        with self._worker_peak_lock:
+            if peak > self._worker_peak_bytes.get(synth_kind, 0):
+                self._worker_peak_bytes[synth_kind] = peak
+
+    def _worker_mem_estimate(self, synths: set[str]) -> int:
+        """Bytes to budget per render worker of these synths: measured peak + 15%, else the default."""
+        out = 0
+        with self._worker_peak_lock:
+            for synth_kind in synths or {"serum1"}:
+                peak = self._worker_peak_bytes.get(synth_kind, 0)
+                default = RENDER_WORKER_MEM_BYTES_BY_SYNTH.get(synth_kind, RENDER_WORKER_MEM_BYTES)
+                out = max(out, int(peak * 1.15) if peak > 0 else default)
+        return out
+
+    def _load_worker_peaks(self) -> dict[str, int]:
+        for synth_kind in ("serum1", "serum2"):
+            try:
+                self._note_worker_peak(synth_kind, self._get_meta(f"{_WORKER_PEAK_META_KEY}_{synth_kind}"))
+            except Exception:
+                pass
+        with self._worker_peak_lock:
+            return dict(self._worker_peak_bytes)
+
+    def _save_worker_peaks(self, saved: dict[str, int]) -> dict[str, int]:
+        with self._worker_peak_lock:
+            now = dict(self._worker_peak_bytes)
+        for synth_kind, peak in now.items():
+            if peak > saved.get(synth_kind, 0):
+                try:
+                    self._set_meta(f"{_WORKER_PEAK_META_KEY}_{synth_kind}", str(peak))
+                except Exception:
+                    pass
+        return now
 
     def _get_meta(self, key: str) -> str | None:
         with self._connect() as conn:
@@ -1512,18 +1571,36 @@ class PresetIndexer:
         # without rewriting hundreds of megabytes on every short batch. The worker count is
         # re-checked against free memory every round (the CLAP/timbre models stay loaded in this
         # process after the first embed), and halved after an out-of-memory error.
-        worker_cap = self.config.cpu_render_workers()
+        # The speed (Setup's "indexing_speed" in config.json) is re-read every round too, so the
+        # user can switch it while indexing runs; workers are sized by the memory they really use.
+        saved_peaks = self._load_worker_peaks()
+        worker_cap = 1 << 16  # lowered only after an out-of-memory error
         last_workers = 0
+        last_speed: str | None = None
         consecutive_oom = 0
         self._delete_stale_wav_in_run = not keep_existing_wav
         try:
             while chunk_queue:
                 if stop_event is not None and stop_event.is_set():
                     break
-                workers = max(1, min(worker_cap, self.config.effective_render_workers()))
-                if progress_cb and workers != last_workers:
-                    progress_cb({**self.get_counts(), "log": f"Rendering with {workers} parallel workers{_free_memory_note()}..."})
+                speed = read_indexing_speed()
+                if last_speed is not None and speed != last_speed:
+                    worker_cap = 1 << 16  # a new choice starts without the old out-of-memory cap
+                # Size by the synths of the chunks this round can take (Serum 2 workers need ~3x the RAM)
+                upcoming = {synth_kind for synth_kind, _items in itertools.islice(chunk_queue, 0, min(worker_cap, 64))}
+                budget = self.config.render_budget(speed=speed, worker_bytes=self._worker_mem_estimate(upcoming))
+                workers = max(1, min(worker_cap, budget.workers))
+                if progress_cb and (workers != last_workers or speed != last_speed):
+                    progress_cb(
+                        {
+                            **self.get_counts(),
+                            "speed": speed,
+                            "workers": workers,
+                            "log": f"{budget.describe(workers)}{_free_memory_note()}...",
+                        }
+                    )
                 last_workers = workers
+                last_speed = speed
                 round_chunks = [chunk_queue.popleft() for _ in range(min(workers, len(chunk_queue)))]
 
                 mem_error: MemoryError | None = None
@@ -1543,6 +1620,7 @@ class PresetIndexer:
                             fut.result()
                         except MemoryError as exc:
                             mem_error = exc
+                saved_peaks = self._save_worker_peaks(saved_peaks)
                 if mem_error is not None:
                     consecutive_oom += 1
                     if workers <= 1 and consecutive_oom > _MAX_OOM_RETRIES:
@@ -1654,7 +1732,7 @@ def main() -> int:
             if args.json_progress:
                 payload = {
                     k: info.get(k)
-                    for k in ("total", "pending", "rendered", "indexed", "failed", "current_preset", "log")
+                    for k in ("total", "pending", "rendered", "indexed", "failed", "current_preset", "log", "speed", "workers")
                     if k in info
                 }
                 print(json.dumps(payload, ensure_ascii=True), flush=True)

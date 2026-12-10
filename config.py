@@ -16,34 +16,159 @@ from dotenv import load_dotenv
 PROJECT_ROOT = Path(__file__).resolve().parent
 DEFAULT_CONFIG_PATH = PROJECT_ROOT / "config.json"
 
-# Rough peak RAM of one render worker (Python + librosa/scipy + DawDreamer + a loaded Serum 1/2 instance)
-# and what to leave free for the OS, the DAW and the indexer's own CLAP/timbre models.
+# Peak RAM of one render worker (Python + librosa/scipy + DawDreamer + a loaded Serum 1/2 instance)
+# before the indexer has measured a real one, and the least to leave free for the OS, the DAW and
+# the indexer's own CLAP/timbre models. Workers report their real peak (src/render_worker.py) and
+# the indexer sizes the next rounds by that.
+# Measured on Windows 11 (10 presets per worker, peak of working set / commit): Serum 1 ~0.76 GB,
+# Serum 2 up to ~2.4 GB (presets with large samples). The old flat 0.9 GB made 8 Serum 2 workers
+# fill a 32 GB PC.
 RENDER_WORKER_MEM_BYTES = 900 * 1024 * 1024
+RENDER_WORKER_MEM_BYTES_BY_SYNTH = {"serum1": 900 * 1024 * 1024, "serum2": 2560 * 1024 * 1024}
 RENDER_MEM_HEADROOM_BYTES = 1536 * 1024 * 1024
+_GB = 1024**3
+
+# Indexing speed chosen in Setup (config.json "indexing_speed"), re-read by the indexer every round
+# so it can be changed while indexing runs. Keep the formulas in sync with Setup's info text
+# (plugin/Installer/Main.cpp, IndexSpeed).
+#   max  - the PC is left to indexing: threads - 1 workers, keeps max(1.5 GB, 5% of RAM) free.
+#   high - default: threads - max(2, threads / 8) workers, keeps 15% of RAM (3..6 GB) free,
+#          enough for a browser / video next to it.
+#   half - half the threads, takes at most half of the RAM that is free (at least 3 GB stay free).
+INDEXING_SPEEDS = ("max", "high", "half")
+DEFAULT_INDEXING_SPEED = "high"
+
+
+def total_memory_bytes() -> int | None:
+    """Physical RAM of this machine, or None if it cannot be determined."""
+    try:
+        if sys.platform == "win32":
+            st = _win_memory_status()
+            return int(st.ullTotalPhys) if st is not None else None
+        if hasattr(os, "sysconf") and "SC_PHYS_PAGES" in os.sysconf_names:
+            return int(os.sysconf("SC_PHYS_PAGES")) * int(os.sysconf("SC_PAGE_SIZE"))
+    except Exception:
+        return None
+    return None
+
+
+def cpu_threads() -> int:
+    return max(1, int(os.cpu_count() or 2))
+
+
+def normalize_indexing_speed(value: Any) -> str:
+    v = str(value or "").strip().lower()
+    return v if v in INDEXING_SPEEDS else DEFAULT_INDEXING_SPEED
+
+
+def read_indexing_speed(config_path: Path | None = None) -> str:
+    """The speed currently set in config.json (Setup may change it while indexing runs)."""
+    try:
+        raw = json.loads((config_path or DEFAULT_CONFIG_PATH).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return DEFAULT_INDEXING_SPEED
+    return normalize_indexing_speed(raw.get("indexing_speed") if isinstance(raw, dict) else None)
+
+
+def cpu_workers_for_speed(speed: str, threads: int) -> int:
+    speed = normalize_indexing_speed(speed)
+    if speed == "max":
+        return max(1, threads - 1)
+    if speed == "half":
+        return max(1, threads // 2)
+    return max(1, threads - max(2, (threads + 4) // 8))  # threads / 8 rounded half up, as in Setup
+
+
+def keep_free_bytes_for_speed(speed: str, total_bytes: int | None, avail_bytes: int) -> int:
+    """RAM that must stay free for everything else while indexing in this mode."""
+    speed = normalize_indexing_speed(speed)
+    total = int(total_bytes or 0)
+    if speed == "max":
+        return max(RENDER_MEM_HEADROOM_BYTES, int(total * 0.05))
+    high = min(6 * _GB, max(3 * _GB, int(total * 0.15)))
+    if speed == "half":
+        return max(high, int(avail_bytes) // 2)
+    return high
+
+
+@dataclass(frozen=True)
+class RenderBudget:
+    speed: str
+    workers: int
+    by_cpu: int
+    by_memory: int | None  # None: free memory unknown
+    keep_free_bytes: int | None
+    worker_bytes: int
+
+    def describe(self, workers: int | None = None) -> str:
+        """Log line; `workers` = the count really used if something lowered it (out of memory)."""
+        names = {"max": "Maximum", "high": "Almost maximum", "half": "Half"}
+        used = self.workers if workers is None else workers
+        text = f"{names.get(self.speed, self.speed)} speed: {used} parallel workers"
+        if used < self.workers:
+            text += " (lowered after running out of memory)"
+        elif self.by_memory is not None and self.by_memory < self.by_cpu:
+            text += f" (limited by RAM, {self.worker_bytes / _GB:.1f} GB each)"
+        if self.keep_free_bytes is not None:
+            text += f", keeping {self.keep_free_bytes / _GB:.1f} GB RAM free"
+        return text
+
+
+def plan_render_workers(
+    speed: str,
+    *,
+    threads: int | None = None,
+    total_bytes: int | None = None,
+    avail_bytes: int | None = None,
+    worker_bytes: int | None = None,
+    override_workers: int = 0,
+) -> RenderBudget:
+    """Workers for one render round: min(CPU budget, RAM budget) for the chosen speed, at least 1.
+
+    `override_workers` (config.json "render_workers" > 0) replaces the CPU budget; the RAM budget
+    always applies (BUG_HISTORY #4: Windows does not overcommit).
+    """
+    speed = normalize_indexing_speed(speed)
+    threads = cpu_threads() if threads is None else max(1, int(threads))
+    per_worker = max(256 * 1024 * 1024, int(worker_bytes or RENDER_WORKER_MEM_BYTES))
+    by_cpu = int(override_workers) if override_workers and override_workers > 0 else cpu_workers_for_speed(speed, threads)
+    if avail_bytes is None:
+        return RenderBudget(speed, max(1, by_cpu), by_cpu, None, None, per_worker)
+    keep = keep_free_bytes_for_speed(speed, total_bytes, int(avail_bytes))
+    by_memory = max(0, (int(avail_bytes) - keep) // per_worker)
+    return RenderBudget(speed, max(1, min(by_cpu, int(by_memory))), by_cpu, int(by_memory), keep, per_worker)
+
+
+def _win_memory_status() -> Any:
+    """GlobalMemoryStatusEx (Windows only), or None."""
+    import ctypes
+
+    class _MemoryStatusEx(ctypes.Structure):
+        _fields_ = [
+            ("dwLength", ctypes.c_ulong),
+            ("dwMemoryLoad", ctypes.c_ulong),
+            ("ullTotalPhys", ctypes.c_ulonglong),
+            ("ullAvailPhys", ctypes.c_ulonglong),
+            ("ullTotalPageFile", ctypes.c_ulonglong),
+            ("ullAvailPageFile", ctypes.c_ulonglong),
+            ("ullTotalVirtual", ctypes.c_ulonglong),
+            ("ullAvailVirtual", ctypes.c_ulonglong),
+            ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+        ]
+
+    st = _MemoryStatusEx()
+    st.dwLength = ctypes.sizeof(_MemoryStatusEx)
+    if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+        return None
+    return st
 
 
 def available_memory_bytes() -> int | None:
     """Memory that new processes can still use right now, or None if it cannot be determined."""
     try:
         if sys.platform == "win32":
-            import ctypes
-
-            class _MemoryStatusEx(ctypes.Structure):
-                _fields_ = [
-                    ("dwLength", ctypes.c_ulong),
-                    ("dwMemoryLoad", ctypes.c_ulong),
-                    ("ullTotalPhys", ctypes.c_ulonglong),
-                    ("ullAvailPhys", ctypes.c_ulonglong),
-                    ("ullTotalPageFile", ctypes.c_ulonglong),
-                    ("ullAvailPageFile", ctypes.c_ulonglong),
-                    ("ullTotalVirtual", ctypes.c_ulonglong),
-                    ("ullAvailVirtual", ctypes.c_ulonglong),
-                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
-                ]
-
-            st = _MemoryStatusEx()
-            st.dwLength = ctypes.sizeof(_MemoryStatusEx)
-            if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+            st = _win_memory_status()
+            if st is None:
                 return None
             # Windows does not overcommit: allocations fail (MemoryError) once the commit limit
             # (RAM + page file) is used up, so respect both free RAM and remaining commit.
@@ -108,7 +233,7 @@ class AppConfig:
     render_backend: str = "auto"  # used by test_vst.py
     render_timeout_sec: int = 20
     batch_size_per_worker: int = 10
-    render_workers: int = 0  # 0 = auto (half the CPU threads, max 8); always capped by free memory
+    render_workers: int = 0  # 0 = auto (by the indexing speed, see plan_render_workers); always capped by free memory
     disable_s2_clips: bool = True
     clap_model: str = "laion/clap-htsat-unfused"
     backend_host: str = "127.0.0.1"
@@ -125,20 +250,24 @@ class AppConfig:
             return Path("/Library/Audio/Plug-Ins/VST3/Serum.vst3")
         return Path("C:/Program Files/Common Files/VST3/Xfer/Serum.vst3")
 
-    def cpu_render_workers(self) -> int:
-        """Worker count from the config / CPU alone, ignoring memory."""
-        if self.render_workers > 0:
-            return self.render_workers
-        return max(1, min(8, (os.cpu_count() or 2) // 2))
+    def render_budget(
+        self,
+        speed: str | None = None,
+        available_bytes: int | None = None,
+        worker_bytes: int | None = None,
+    ) -> RenderBudget:
+        """Parallel render workers for the chosen speed that fit in the memory free right now."""
+        return plan_render_workers(
+            speed or read_indexing_speed(),
+            total_bytes=total_memory_bytes(),
+            avail_bytes=available_memory_bytes() if available_bytes is None else available_bytes,
+            worker_bytes=worker_bytes,
+            override_workers=self.render_workers,
+        )
 
     def effective_render_workers(self, available_bytes: int | None = None) -> int:
         """Parallel render workers that fit in the memory free right now (at least 1)."""
-        workers = self.cpu_render_workers()
-        avail = available_memory_bytes() if available_bytes is None else available_bytes
-        if avail is None:
-            return workers
-        by_memory = (int(avail) - RENDER_MEM_HEADROOM_BYTES) // RENDER_WORKER_MEM_BYTES
-        return max(1, min(workers, int(by_memory)))
+        return self.render_budget(available_bytes=available_bytes).workers
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -552,8 +681,17 @@ def load_config(config_path: Path | None = None, auto_detect_if_empty: bool = Tr
 def save_config(cfg: AppConfig, config_path: Path | None = None) -> Path:
     """Persist configuration to config.json."""
     target = config_path or DEFAULT_CONFIG_PATH
+    payload = cfg.to_dict()
+    # Keep keys this class does not own (e.g. "indexing_speed", written by Setup and possibly
+    # changed while the backend runs) instead of dropping them on every save.
+    try:
+        existing = json.loads(target.read_text(encoding="utf-8-sig")) if target.exists() else None
+    except (OSError, ValueError, UnicodeDecodeError):
+        existing = None
+    if isinstance(existing, dict):
+        payload = {**{k: v for k, v in existing.items() if k not in payload}, **payload}
     # Write-then-rename so a crash mid-write never leaves a truncated config.json
     tmp = target.with_name(target.name + ".tmp")
-    tmp.write_text(json.dumps(cfg.to_dict(), indent=2), encoding="utf-8")
+    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     atomic_replace(tmp, target)
     return target

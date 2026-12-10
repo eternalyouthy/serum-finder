@@ -117,6 +117,45 @@ def _suppress_windows_crash_dialogs() -> None:
         pass
 
 
+def _peak_memory_bytes() -> int:
+    """This process's peak memory so far (0 if unknown). The indexer sizes later rounds by it."""
+    try:
+        if sys.platform == "win32":
+            import ctypes
+            from ctypes import wintypes
+
+            class _Counters(ctypes.Structure):
+                _fields_ = [
+                    ("cb", wintypes.DWORD),
+                    ("PageFaultCount", wintypes.DWORD),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+
+            c = _Counters()
+            c.cb = ctypes.sizeof(_Counters)
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.GetCurrentProcess.restype = wintypes.HANDLE
+            k32.K32GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(_Counters), wintypes.DWORD]
+            k32.K32GetProcessMemoryInfo.restype = wintypes.BOOL
+            if not k32.K32GetProcessMemoryInfo(k32.GetCurrentProcess(), ctypes.byref(c), c.cb):
+                return 0
+            # Working set = RAM in use; pagefile usage = commit (what counts toward MemoryError).
+            return int(max(c.PeakWorkingSetSize, c.PeakPagefileUsage))
+        import resource
+
+        peak = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+        return peak if sys.platform == "darwin" else peak * 1024  # Linux reports KiB
+    except Exception:
+        return 0
+
+
 def _lower_priority_posix() -> None:
     """Yield CPU to the user's foreground apps (Windows gets BELOW_NORMAL from the indexer's Popen)."""
     if sys.platform == "win32":
@@ -209,6 +248,7 @@ def main() -> int:
                         "preview_low_wav": str(written_low) if written_low is not None else "",
                         "features_path": str(feat_path),
                         "anchor_notes": notes,
+                        "peak_mem": _peak_memory_bytes(),
                     }
                 ),
                 flush=True,
@@ -221,6 +261,7 @@ def main() -> int:
                         "id": item["id"],
                         "status": "failed",
                         "error": str(exc),
+                        "peak_mem": _peak_memory_bytes(),
                     }
                 ),
                 flush=True,
