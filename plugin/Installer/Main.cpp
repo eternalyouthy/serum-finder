@@ -15,6 +15,7 @@
 #include "../Source/SFTheme.h"
 #include "../Source/SFLogo.h"
 #include "../Source/SFAbout.h"
+#include "../Source/SFIndexSpeed.h"
 #include "SetupI18n.h"
 
 #if JUCE_WINDOWS
@@ -739,9 +740,15 @@ bool writeProjectConfig(const juce::File& projectRoot, const juce::String& s1Plu
 // backend's plan_render_workers (config.py) decides, and the formulas must stay the same.
 namespace IndexSpeed
 {
-const juce::StringArray kIds { "half", "high", "max" };  // left to right: slowest to fastest
-
-juce::String normalize(const juce::String& s) { return kIds.contains(s) ? s : juce::String("high"); }
+// Formulas shared with the plugin / desktop app (SFIndexSpeed.h; config.py has the same).
+const juce::StringArray& kIds = sf::indexspeed::ids();
+using sf::indexspeed::normalize;
+using sf::indexspeed::threads;
+using sf::indexspeed::ramGb;
+using sf::indexspeed::highDrop;
+using sf::indexspeed::cpuWorkers;
+using sf::indexspeed::keepFreeGb;
+using sf::indexspeed::estimatedWorkers;
 
 juce::String load(const juce::File& projectRoot)
 {
@@ -765,38 +772,6 @@ bool save(const juce::File& projectRoot, const juce::String& speed)
     // speed, so the buttons would seem to do nothing: the user's choice here replaces it.
     obj->removeProperty("render_workers");
     return cfgFile.replaceWithText(juce::JSON::toString(existing, false));
-}
-
-int threads() { return juce::jmax(1, juce::SystemStats::getNumCpus()); }
-double ramGb() { return juce::jmax(1, juce::SystemStats::getMemorySizeInMegabytes()) / 1024.0; }
-int highDrop(int t) { return juce::jmax(2, (t + 4) / 8); }
-
-int cpuWorkers(const juce::String& speed, int t)
-{
-    if (speed == "max")
-        return juce::jmax(1, t - 1);
-    if (speed == "half")
-        return juce::jmax(1, t / 2);
-    return juce::jmax(1, t - highDrop(t));
-}
-
-double keepFreeGb(const juce::String& speed, double ram)
-{
-    if (speed == "max")
-        return juce::jmax(1.5, ram * 0.05);
-    return juce::jlimit(3.0, 6.0, ram * 0.15);
-}
-
-// Rough worker count for time estimates before indexing starts (assumes ~75% of RAM is free
-// and ~1.6 GB per worker, a mix of Serum 1 and Serum 2 presets).
-int estimatedWorkers(const juce::String& speed)
-{
-    const int t = threads();
-    const double ram = ramGb(), freeGb = ram * 0.75;
-    double budget = freeGb - keepFreeGb(speed, ram);
-    if (speed == "half")
-        budget = juce::jmin(budget, freeGb * 0.5);
-    return juce::jmax(1, juce::jmin(cpuWorkers(speed, t), (int) (budget / 1.6)));
 }
 
 juce::String gb(double v)
