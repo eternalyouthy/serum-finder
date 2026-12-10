@@ -107,6 +107,28 @@ inline void saveDarkPreference(bool dark)
     f.replaceWithText(juce::JSON::toString(v, false));
 }
 
+// UI language ("en" by default, "ru"), shared by Setup and the plugin through ui.json.
+inline juce::String loadLanguagePreference()
+{
+    auto v = juce::JSON::parse(uiSettingsFile());
+    if (auto* obj = v.getDynamicObject())
+        if (obj->getProperty("language").toString() == "ru")
+            return "ru";
+    return "en";
+}
+
+inline void saveLanguagePreference(const juce::String& lang)
+{
+    auto f = uiSettingsFile();
+    f.getParentDirectory().createDirectory();
+    auto v = juce::JSON::parse(f);
+    auto* obj = v.getDynamicObject();
+    if (obj == nullptr)
+        v = juce::var(obj = new juce::DynamicObject());
+    obj->setProperty("language", lang == "ru" ? "ru" : "en");
+    f.replaceWithText(juce::JSON::toString(v, false));
+}
+
 // Button roles, set with button.getProperties().set(sf::kRole, ...)
 static const juce::Identifier kRole { "sfRole" };
 static const juce::String kPrimary { "primary" }, kGhost { "ghost" }, kDanger { "danger" }, kLink { "link" };

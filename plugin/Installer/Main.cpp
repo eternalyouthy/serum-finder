@@ -15,6 +15,7 @@
 #include "../Source/SFTheme.h"
 #include "../Source/SFLogo.h"
 #include "../Source/SFAbout.h"
+#include "SetupI18n.h"
 
 #if JUCE_WINDOWS
  #ifndef WIN32_LEAN_AND_MEAN
@@ -32,13 +33,27 @@
 namespace
 {
 juce::String u8(const char* text) { return juce::String(juce::CharPointer_UTF8(text)); }
+using sfi18n::tr;
+using sfi18n::trf;
+using sfi18n::trMessage;
 
 juce::String withThousands(int n)
 {
+    // 15,454 in English, 15 454 (no-break space) in Russian
+    const auto sep = sfi18n::isRussian() ? juce::String::fromUTF8("\xc2\xa0") : juce::String(",");
     auto s = juce::String(n);
     for (int i = s.length() - 3; i > 0; i -= 3)
-        s = s.substring(0, i) + "," + s.substring(i);
+        s = s.substring(0, i) + sep + s.substring(i);
     return s;
+}
+
+// "45 min" / "5 h 36 min" (Russian: "45 мин" / "5 ч 36 мин")
+juce::String formatMinutes(int minutes)
+{
+    minutes = juce::jmax(1, minutes);
+    if (minutes < 90)
+        return sfi18n::trf("{0} min", { juce::String(minutes) });
+    return sfi18n::trf("{0} h {1} min", { juce::String(minutes / 60), juce::String(minutes % 60) });
 }
 
 // Instrument + capture effect ("Serum Finder Capture": mixer insert / master bus). Both are
@@ -718,6 +733,124 @@ bool writeProjectConfig(const juce::File& projectRoot, const juce::String& s1Plu
     }
     return true;
 }
+
+// Indexing speed: config.json "indexing_speed" (max / high / half). The indexer re-reads it before
+// every batch, so a change applies while indexing runs. The numbers here are only for the UI; the
+// backend's plan_render_workers (config.py) decides, and the formulas must stay the same.
+namespace IndexSpeed
+{
+const juce::StringArray kIds { "half", "high", "max" };  // left to right: slowest to fastest
+
+juce::String normalize(const juce::String& s) { return kIds.contains(s) ? s : juce::String("high"); }
+
+juce::String load(const juce::File& projectRoot)
+{
+    auto v = juce::JSON::parse(projectRoot.getChildFile("config.json"));
+    return normalize(v.getProperty("indexing_speed", juce::var()).toString());
+}
+
+bool save(const juce::File& projectRoot, const juce::String& speed)
+{
+    auto cfgFile = projectRoot.getChildFile("config.json");
+    juce::var existing = cfgFile.existsAsFile() ? juce::JSON::parse(cfgFile) : juce::var();
+    auto* obj = existing.getDynamicObject();
+    if (obj == nullptr)
+    {
+        if (cfgFile.existsAsFile())
+            return false;  // unreadable right now: never replace the user's config with a stub
+        existing = juce::var(obj = new juce::DynamicObject());
+    }
+    obj->setProperty("indexing_speed", normalize(speed));
+    // A hand-set "render_workers" (the old way to go faster) would override the CPU part of every
+    // speed, so the buttons would seem to do nothing: the user's choice here replaces it.
+    obj->removeProperty("render_workers");
+    return cfgFile.replaceWithText(juce::JSON::toString(existing, false));
+}
+
+int threads() { return juce::jmax(1, juce::SystemStats::getNumCpus()); }
+double ramGb() { return juce::jmax(1, juce::SystemStats::getMemorySizeInMegabytes()) / 1024.0; }
+int highDrop(int t) { return juce::jmax(2, (t + 4) / 8); }
+
+int cpuWorkers(const juce::String& speed, int t)
+{
+    if (speed == "max")
+        return juce::jmax(1, t - 1);
+    if (speed == "half")
+        return juce::jmax(1, t / 2);
+    return juce::jmax(1, t - highDrop(t));
+}
+
+double keepFreeGb(const juce::String& speed, double ram)
+{
+    if (speed == "max")
+        return juce::jmax(1.5, ram * 0.05);
+    return juce::jlimit(3.0, 6.0, ram * 0.15);
+}
+
+// Rough worker count for time estimates before indexing starts (assumes ~75% of RAM is free
+// and ~1.6 GB per worker, a mix of Serum 1 and Serum 2 presets).
+int estimatedWorkers(const juce::String& speed)
+{
+    const int t = threads();
+    const double ram = ramGb(), freeGb = ram * 0.75;
+    double budget = freeGb - keepFreeGb(speed, ram);
+    if (speed == "half")
+        budget = juce::jmin(budget, freeGb * 0.5);
+    return juce::jmax(1, juce::jmin(cpuWorkers(speed, t), (int) (budget / 1.6)));
+}
+
+juce::String gb(double v)
+{
+    auto s = juce::String(v, 1);
+    return sfi18n::isRussian() ? s.replaceCharacter('.', ',') : s;
+}
+
+juce::String label(const juce::String& speed)
+{
+    return speed == "max" ? tr("Maximum") : speed == "half" ? tr("Half") : tr("Almost max");
+}
+
+juce::String effect(const juce::String& speed)
+{
+    return speed == "max"    ? tr("Fastest. The computer is hard to use meanwhile: best overnight.")
+           : speed == "half" ? tr("Slower, but you can keep working: the DAW stays responsive.")
+                             : tr("Fast. Video, browser and chats still work, nothing heavier.");
+}
+
+// The "i" dialog: what each mode does, with this computer's numbers.
+juce::String explanation()
+{
+    const int t = threads();
+    const double ram = ramGb();
+    juce::String s;
+    s << tr("Indexing plays every preset in its own copy of Serum (a \"worker\"). More workers at once = faster, "
+            "but more CPU and RAM. Before every batch of presets Serum Finder checks the free RAM and starts as many "
+            "workers as the chosen mode allows: the smaller of the CPU and the RAM limit.")
+      << "\n\n"
+      << trf("This PC: {0} threads, {1} GB RAM. One worker needs about 0.9 GB with Serum 1 and up to 2.5 GB with Serum 2 "
+             "(measured while indexing).",
+             { juce::String(t), juce::String(juce::roundToInt(ram)) })
+      << "\n\n"
+      << u8("\xe2\x80\xa2 ")
+      << trf("Half: half the threads = {0} workers, and at most half of the free RAM (at least {1} GB stays free). "
+             "Slower, but you can keep working; the DAW stays responsive.",
+             { juce::String(cpuWorkers("half", t)), gb(keepFreeGb("half", ram)) })
+      << "\n"
+      << u8("\xe2\x80\xa2 ")
+      << trf("Almost max (default): {0} workers (threads - {1}), keeps {2} GB RAM free. Video, browser and chats still "
+             "work, nothing heavier.",
+             { juce::String(cpuWorkers("high", t)), juce::String(highDrop(t)), gb(keepFreeGb("high", ram)) })
+      << "\n"
+      << u8("\xe2\x80\xa2 ")
+      << trf("Maximum: threads - 1 = {0} workers, keeps {1} GB RAM free. Fastest; the computer is hard to use meanwhile. "
+             "Good for overnight.",
+             { juce::String(cpuWorkers("max", t)), gb(keepFreeGb("max", ram)) })
+      << "\n\n"
+      << tr("You can switch the speed at any time; it applies from the next batch (a few seconds). You can also close "
+            "Setup now and index the rest later: run Setup again and it continues where it stopped.");
+    return s;
+}
+} // namespace IndexSpeed
 
 #if JUCE_WINDOWS
 juce::String escapeBatchPath(const juce::String& path)
@@ -1730,6 +1863,8 @@ public:
     struct Progress
     {
         int total = 0, indexed = 0, rendered = 0, failed = 0, pending = 0;
+        int workers = 0;      // parallel render workers in use (0 = not reported yet)
+        juce::String speed;   // indexing speed those workers were sized for
         juce::String current, log;
         bool done = false;
     };
@@ -1806,6 +1941,9 @@ public:
                 last.current = v["current_preset"].toString();
             if (v.hasProperty("log"))
                 last.log = v["log"].toString();
+            last.workers = pick("workers", last.workers);
+            if (v.hasProperty("speed"))
+                last.speed = v["speed"].toString();
             last.done = (bool) v.getProperty("done", false);
             if (onProgress)
                 onProgress(last);
@@ -1897,6 +2035,7 @@ public:
     PathRow(const juce::String& title, bool folder) : isFolder(folder)
     {
         caption = title;
+        changeBtn.setButtonText(tr("Change"));
         styleButton(changeBtn, sf::kGhost);
         changeBtn.onClick = [this] { if (onChange) onChange(); };
         addAndMakeVisible(changeBtn);
@@ -1919,14 +2058,15 @@ public:
         r.removeFromLeft(18);
         g.setColour(p.text);
         g.setFont(uiFont(14.0f, true));
-        g.drawText(caption, r.removeFromLeft(110), juce::Justification::centredLeft);
+        g.drawText(tr(caption.toRawUTF8()), r.removeFromLeft(110), juce::Justification::centredLeft);
         g.setColour(ok ? p.muted : p.warning);
         g.setFont(uiFont(13.0f));
-        g.drawText(ok ? path : (path.isEmpty() ? "Not found - click Change" : "Missing: " + path), r,
+        g.drawText(ok ? path : (path.isEmpty() ? tr("Not found - click Change") : tr("Missing: ") + path), r,
                    juce::Justification::centredLeft, true);
     }
 
     void resized() override { changeBtn.setBounds(getLocalBounds().removeFromRight(84).reduced(0, 3)); }
+    void lookAndFeelChanged() override { changeBtn.setButtonText(tr("Change")); }
 
 private:
     juce::String caption, path;
@@ -1944,7 +2084,7 @@ public:
     FolderRow()
     {
         styleButton(removeBtn, sf::kLink);
-        removeBtn.setTooltip("Remove this folder from the library");
+        removeBtn.setTooltip(tr("Remove this folder from the library"));
         removeBtn.onClick = [this] { if (onRemove) onRemove(); };
         addAndMakeVisible(removeBtn);
     }
@@ -1978,7 +2118,7 @@ public:
                    r.removeFromTop(r.getHeight() / 2), juce::Justification::bottomLeft, true);
         g.setColour(exists ? p.muted : p.warning);
         g.setFont(uiFont(12.0f));
-        g.drawText(exists ? folder.path : "Folder not found: " + folder.path, r, juce::Justification::topLeft, true);
+        g.drawText(exists ? folder.path : tr("Folder not found: ") + folder.path, r, juce::Justification::topLeft, true);
 
         if (folder.presetCount < 0)
             return;
@@ -2002,11 +2142,12 @@ public:
         {
             g.setColour(p.warning);
             g.setFont(uiFont(12.0f));
-            g.drawText("no presets found", countArea, juce::Justification::centredRight);
+            g.drawText(tr("no presets found"), countArea, juce::Justification::centredRight);
         }
     }
 
     void resized() override { removeBtn.setBounds(getLocalBounds().reduced(10, 9).removeFromRight(30)); }
+    void lookAndFeelChanged() override { removeBtn.setTooltip(tr("Remove this folder from the library")); }
 
 private:
     PresetFolder folder;
@@ -2025,7 +2166,7 @@ public:
     void paint(juce::Graphics& g) override
     {
         const auto& p = paletteOf(*this);
-        const juce::StringArray names { "Setup", "Install & index", "Done" };
+        const juce::StringArray names { tr("Setup"), tr("Install & index"), tr("Done") };
         const float w = (float) getWidth() / names.size();
         for (int i = 0; i < names.size(); ++i)
         {
@@ -2058,7 +2199,7 @@ public:
             }
             g.setColour(active ? p.text : p.muted);
             g.setFont(uiFont(14.0f, active));
-            g.drawText(names[i], juce::Rectangle<float>(cx + 18.0f, 0.0f, 110.0f, (float) getHeight()), juce::Justification::centredLeft);
+            g.drawText(names[i], juce::Rectangle<float>(cx + 18.0f, 0.0f, w - 40.0f, (float) getHeight()), juce::Justification::centredLeft);
         }
     }
 
@@ -2604,6 +2745,7 @@ public:
     {
         state = s;
         isBusy = busy;
+        rawMessage = message;
         const int nl = message.indexOfChar('\n');
         if (nl >= 0)
         {
@@ -2620,7 +2762,7 @@ public:
         secondaryBtn.setVisible(false);
         progress.setVisible(busy);
         if (!busy && s == PythonEnvJob::State::NeedsSetup)
-            show(primaryBtn, "Install components", onSetup);
+            show(primaryBtn, tr("Install components"), onSetup);
         else if (!busy && s == PythonEnvJob::State::NoPython)
         {
 #if JUCE_MAC
@@ -2628,26 +2770,26 @@ public:
                                  || juce::File("/usr/local/bin/brew").existsAsFile();
             if (hasBrew)
             {
-                show(primaryBtn, "Install Python 3.12", onInstallPython);
-                show(secondaryBtn, "Check again", onRecheck);
+                show(primaryBtn, tr("Install Python 3.12"), onInstallPython);
+                show(secondaryBtn, tr("Check again"), onRecheck);
             }
             else
             {
-                show(primaryBtn, "Get Python 3.12", onDownload);
-                show(secondaryBtn, "Check again", onRecheck);
+                show(primaryBtn, tr("Get Python 3.12"), onDownload);
+                show(secondaryBtn, tr("Check again"), onRecheck);
             }
 #elif JUCE_WINDOWS
-            show(primaryBtn, "Install Python 3.12", onInstallPython);
-            show(secondaryBtn, "Check again", onRecheck);
+            show(primaryBtn, tr("Install Python 3.12"), onInstallPython);
+            show(secondaryBtn, tr("Check again"), onRecheck);
 #else
             // Linux: Python comes from the distro's package manager; setup cannot install it.
-            show(primaryBtn, "Check again", onRecheck);
+            show(primaryBtn, tr("Check again"), onRecheck);
 #endif
         }
         else if (!busy && s == PythonEnvJob::State::Failed)
         {
-            show(primaryBtn, "Try again", onSetup);
-            show(secondaryBtn, "Get Python 3.12", onDownload);
+            show(primaryBtn, tr("Try again"), onSetup);
+            show(secondaryBtn, tr("Get Python 3.12"), onDownload);
         }
         resized();
         repaint();
@@ -2660,6 +2802,15 @@ public:
     }
 
     bool isReady() const { return state == PythonEnvJob::State::Ready && !isBusy; }
+
+    void lookAndFeelChanged() override
+    {
+        // the language may have changed: rebuild the button labels (keeps the progress detail)
+        const auto keepDetail = detail;
+        setState(state, isBusy, rawMessage);
+        if (isBusy)
+            detail = keepDetail;
+    }
 
     void paint(juce::Graphics& g) override
     {
@@ -2678,19 +2829,19 @@ public:
         auto t = textArea;
         g.setColour(p.text);
         g.setFont(uiFont(14.0f, true));
-        g.drawText(text, t.removeFromTop(t.getHeight() / 2 + 2), juce::Justification::bottomLeft, true);
+        g.drawText(trMessage(text), t.removeFromTop(t.getHeight() / 2 + 2), juce::Justification::bottomLeft, true);
         g.setColour(p.muted);
         g.setFont(uiFont(12.5f));
-        auto sub = detail.isNotEmpty() ? detail
+        auto sub = detail.isNotEmpty() ? trMessage(detail)
                                        : (state == PythonEnvJob::State::NoPython
 #if JUCE_MAC
-                                              ? "Install Python 3.12 via Homebrew or python.org, then press Check again."
+                                              ? tr("Install Python 3.12 via Homebrew or python.org, then press Check again.")
 #elif JUCE_WINDOWS
-                                              ? "Installs per-user, no admin needed. Or get it from python.org and press Check again."
+                                              ? tr("Installs per-user, no admin needed. Or get it from python.org and press Check again.")
 #else
-                                              ? "Install Python 3.12 (3.10-3.14 work) and its venv module (python3-venv) with your package manager, then press Check again."
+                                              ? tr("Install Python 3.12 (3.10-3.14 work) and its venv module (python3-venv) with your package manager, then press Check again.")
 #endif
-                                              : (state == PythonEnvJob::State::Ready ? "Python and all components found." : juce::String()));
+                                              : (state == PythonEnvJob::State::Ready ? tr("Python and all components found.") : juce::String()));
         g.drawText(sub, t, juce::Justification::topLeft, true);
     }
 
@@ -2726,7 +2877,7 @@ private:
 
     PythonEnvJob::State state = PythonEnvJob::State::Unknown;
     bool isBusy = false;
-    juce::String text { "Checking Python environment..." }, detail;
+    juce::String text { "Checking Python environment..." }, detail, rawMessage { "Checking Python environment..." };
     double progressValue = -1.0;
     juce::ProgressBar progress { progressValue };
     juce::TextButton primaryBtn, secondaryBtn;
@@ -2766,7 +2917,7 @@ public:
         s2Row.onChange = [this] { choose(true, "Select Serum2.vst3 (yabridge: ~/.vst3/yabridge)", "*.vst3", [this](juce::File f) { s2Row.setPath(f.getFullPathName()); }); };
 #endif
         vst3Row.onChange = [this] {
-            choose(true, "Select the VST3 folder for Serum Finder (instrument)", {}, [this](juce::File f) {
+            choose(true, tr("Select the VST3 folder for Serum Finder (instrument)"), {}, [this](juce::File f) {
                 // The capture effect follows the instrument unless it was put somewhere else.
                 if (captureRow.getPath() == vst3Row.getPath())
                     captureRow.setPath(f.getFullPathName());
@@ -2775,7 +2926,7 @@ public:
             });
         };
         captureRow.onChange = [this] {
-            choose(true, "Select the VST3 folder for Serum Finder Capture (mixer effect)", {}, [this](juce::File f) {
+            choose(true, tr("Select the VST3 folder for Serum Finder Capture (mixer effect)"), {}, [this](juce::File f) {
                 captureRow.setPath(f.getFullPathName());
                 refreshInUseWarning();
             });
@@ -2804,13 +2955,11 @@ public:
         addAndMakeVisible(errorLabel);
 
         styleButton(forceCloseBtn, sf::kDanger);
-        forceCloseBtn.setTooltip("Force-close any DAW or background Serum Finder process locking the Serum Finder plugins");
         forceCloseBtn.onClick = [this] { handleForceClose(); };
         addChildComponent(forceCloseBtn);
 
 #if JUCE_WINDOWS
         cfaToggle.setToggleState(true, juce::dontSendNotification);
-        cfaToggle.setTooltip("Prevents Windows Security 'Protected folder access blocked' alerts while Serum indexes presets.");
         addAndMakeVisible(cfaToggle);
 #else
         cfaToggle.setToggleState(false, juce::dontSendNotification);
@@ -2823,6 +2972,7 @@ public:
         pyBanner.onDownload = [] { juce::URL("https://www.python.org/downloads/release/python-31210/").launchInDefaultBrowser(); };
         addAndMakeVisible(pyBanner);
 
+        relabel();
         recount();
         if (env.extractError.isNotEmpty())
             showError(env.extractError);
@@ -2861,7 +3011,7 @@ public:
 
     void showError(const juce::String& message, bool showForceClose = false)
     {
-        errorLabel.setText(message, juce::dontSendNotification);
+        errorLabel.setText(trMessage(message), juce::dontSendNotification);
         errorLabel.setColour(juce::Label::textColourId, paletteOf(*this).danger);
         forceCloseBtn.setVisible(showForceClose);
         forceCloseBtn.setEnabled(true);
@@ -2889,11 +3039,12 @@ public:
     {
         installBusy = busy;
         updateInstallEnabled();
-        installBtn.setButtonText(busy ? "Installing..." : "Install");
+        installBtn.setButtonText(busy ? tr("Installing...") : tr("Install"));
     }
 
     void lookAndFeelChanged() override
     {
+        relabel();
         folderList.updateContent();
         folderList.repaint();
     }
@@ -2901,24 +3052,24 @@ public:
     void paint(juce::Graphics& g) override
     {
         const auto& p = paletteOf(*this);
-        drawSectionTitle(g, p, pluginsTitle, "Serum plugins", "presets are rendered through these");
-        drawSectionTitle(g, p, foldersTitle, "Preset folders", "every preset in them becomes searchable");
+        drawSectionTitle(g, p, pluginsTitle, tr("Serum plugins"), tr("presets are rendered through these"));
+        drawSectionTitle(g, p, foldersTitle, tr("Preset folders"), tr("every preset in them becomes searchable"));
 #if JUCE_MAC
-        drawSectionTitle(g, p, destTitle, "Install to", "VST3 folders (AU for Logic Pro goes to the matching Components folder)");
+        drawSectionTitle(g, p, destTitle, tr("Install to"), tr("VST3 folders (AU for Logic Pro goes to the matching Components folder)"));
 #else
-        drawSectionTitle(g, p, destTitle, "Install to", "VST3 folders: the instrument, and Capture (effect for a track or the master)");
+        drawSectionTitle(g, p, destTitle, tr("Install to"), tr("VST3 folders: the instrument, and Capture (effect for a track or the master)"));
 #endif
         if (env.folders.isEmpty())
         {
             g.setColour(p.muted);
             g.setFont(uiFont(13.0f));
-            g.drawText("No preset folders yet - add the folders that contain your .fxp / .SerumPreset files.",
+            g.drawText(tr("No preset folders yet - add the folders that contain your .fxp / .SerumPreset files."),
                        folderList.getBounds(), juce::Justification::centred);
         }
 
         g.setColour(p.warning);
         g.setFont(uiFont(12.5f));
-        g.drawText("If your DAW or Serum Finder is open, close it before installing - leaving it open can cause bugs.",
+        g.drawText(tr("If your DAW or Serum Finder is open, close it before installing - leaving it open can cause bugs."),
                    dawHintArea, juce::Justification::centredLeft, true);
 
         g.setColour(p.border);
@@ -2999,7 +3150,7 @@ private:
 
     void addFolder()
     {
-        choose(true, "Add a preset folder", {}, [this](juce::File dir) {
+        choose(true, tr("Add a preset folder"), {}, [this](juce::File dir) {
             for (const auto& f : env.folders)
                 if (juce::File(f.path) == dir)
                     return;
@@ -3025,7 +3176,7 @@ private:
     void updateInstallEnabled()
     {
         installBtn.setEnabled(!installBusy && !env.folders.isEmpty() && pyBanner.isReady());
-        installBtn.setTooltip(pyBanner.isReady() ? juce::String() : "Set up Python first (see the banner above)");
+        installBtn.setTooltip(pyBanner.isReady() ? juce::String() : tr("Set up Python first (see the banner above)"));
     }
 
     void runPythonJob(PythonEnvJob::Mode mode)
@@ -3057,14 +3208,14 @@ private:
         if (total == 0)
             return {};
         const int toRender = juce::jmax(0, total - alreadyIndexed);
-        const int workers = juce::jlimit(1, 8, juce::SystemStats::getNumCpus() / 2);
+        const int workers = IndexSpeed::estimatedWorkers("high");
         const int minutes = juce::jmax(1, (int) std::ceil(toRender * 14.5 / workers / 60.0));
-        auto s = withThousands(total) + " presets";
+        auto s = trf("{0} presets", { withThousands(total) });
         if (alreadyIndexed > 0 && toRender < 20)  // a handful are presets that render silent
-            return s + u8(" \xc2\xb7 already indexed");
+            return s + tr(" \xc2\xb7 already indexed");
         if (alreadyIndexed > 0)
-            return s + u8(" \xc2\xb7 ") + withThousands(toRender) + u8(" new \xc2\xb7 indexing ~") + juce::String(minutes) + " min";
-        return s + u8(" \xc2\xb7 first indexing ~") + juce::String(minutes) + " min";
+            return s + trf(" \xc2\xb7 {0} new \xc2\xb7 indexing ~{1}", { withThousands(toRender), formatMinutes(minutes) });
+        return s + trf(" \xc2\xb7 first indexing ~{0}", { formatMinutes(minutes) });
     }
 
     void choose(bool folder, const juce::String& title, const juce::String& patterns, std::function<void(juce::File)> done)
@@ -3080,6 +3231,18 @@ private:
             if (f != juce::File())
                 done(f);
         });
+    }
+
+    void relabel()
+    {
+        addFolderBtn.setButtonText(tr("+ Add folder"));
+        installBtn.setButtonText(installBusy ? tr("Installing...") : tr("Install"));
+        uninstallBtn.setButtonText(tr("Uninstall"));
+        forceCloseBtn.setButtonText(tr("Force close"));
+        forceCloseBtn.setTooltip(tr("Force-close any DAW or background Serum Finder process locking the Serum Finder plugins"));
+        cfaToggle.setButtonText(tr("Allow Python renderer in Windows Defender Controlled Folder Access"));
+        cfaToggle.setTooltip(tr("Prevents Windows Security 'Protected folder access blocked' alerts while Serum indexes presets."));
+        updateInstallEnabled();
     }
 
     void refreshInUseWarning()
@@ -3125,10 +3288,31 @@ private:
 };
 
 // ---------------------------------------------------------------- Step 2
+// Round "i" button that opens an explanation.
+class InfoButton : public juce::Button
+{
+public:
+    InfoButton() : juce::Button("info") { setMouseCursor(juce::MouseCursor::PointingHandCursor); }
+
+    void paintButton(juce::Graphics& g, bool highlighted, bool down) override
+    {
+        const auto& p = paletteOf(*this);
+        auto r = getLocalBounds().toFloat().reduced(2.0f);
+        g.setColour(highlighted || down ? p.accent.withAlpha(0.16f) : p.surfaceAlt);
+        g.fillEllipse(r);
+        g.setColour(highlighted ? p.accent : p.border);
+        g.drawEllipse(r.reduced(0.5f), 1.0f);
+        g.setColour(highlighted ? p.accent : p.text);
+        g.setFont(uiFont(r.getHeight() * 0.58f, true));
+        g.drawText("i", r.translated(0.0f, 0.5f), juce::Justification::centred);
+    }
+};
+
 class IndexPage : public juce::Component
 {
 public:
-    std::function<void()> onPauseResume, onFinishLater, onContinueAnyway;
+    std::function<void()> onPauseResume, onFinishLater, onContinueAnyway, onSpeedInfo;
+    std::function<void(const juce::String&)> onSpeedChanged;
 
     IndexPage()
     {
@@ -3138,15 +3322,41 @@ public:
         pauseBtn.onClick = [this] { if (onPauseResume) onPauseResume(); };
         addAndMakeVisible(pauseBtn);
         styleButton(skipBtn, sf::kGhost);
-        skipBtn.setTooltip("Stop indexing and use the plugin with the presets indexed so far");
         skipBtn.onClick = [this] { if (onContinueAnyway) onContinueAnyway(); };
         addAndMakeVisible(skipBtn);
         styleButton(laterBtn, sf::kLink);
         laterBtn.onClick = [this] { if (onFinishLater) onFinishLater(); };
         addChildComponent(laterBtn);
+        for (int i = 0; i < IndexSpeed::kIds.size(); ++i)
+        {
+            const auto id = IndexSpeed::kIds[i];
+            speedBtns[i].onClick = [this, id] {
+                if (id == speed)
+                    return;
+                setSpeed(id);
+                waitingForSpeed = true;  // caption says "applies from the next batch" until a new count arrives
+                if (onSpeedChanged)
+                    onSpeedChanged(id);
+            };
+            addAndMakeVisible(speedBtns[i]);
+        }
+        infoBtn.onClick = [this] { if (onSpeedInfo) onSpeedInfo(); };
+        addAndMakeVisible(infoBtn);
+        relabel();
     }
 
     void setInstalledTo(const juce::String& dir) { installedTo = dir; repaint(); }
+
+    void setSpeed(const juce::String& id)
+    {
+        speed = IndexSpeed::normalize(id);
+        for (int i = 0; i < IndexSpeed::kIds.size(); ++i)
+        {
+            styleButton(speedBtns[i], IndexSpeed::kIds[i] == speed ? sf::kPrimary : sf::kGhost);
+            speedBtns[i].repaint();
+        }
+        repaint();
+    }
 
     void setRunning(bool running)
     {
@@ -3154,11 +3364,13 @@ public:
         pausing = false;
         pauseBtn.setEnabled(true);
         skipBtn.setEnabled(true);
-        pauseBtn.setButtonText(running ? "Pause" : "Resume");
+        pauseBtn.setButtonText(running ? tr("Pause") : tr("Resume"));
         styleButton(pauseBtn, running ? sf::kGhost : sf::kPrimary);
         laterBtn.setVisible(!running);
         if (running && progress < 0.0)
             progress = -1.0;
+        if (!running)
+            waitingForSpeed = false;
         pauseBtn.repaint();
         repaint();
     }
@@ -3169,7 +3381,7 @@ public:
         pausing = true;
         pauseBtn.setEnabled(false);
         skipBtn.setEnabled(false);
-        pauseBtn.setButtonText(u8("Pausing\xe2\x80\xa6"));
+        pauseBtn.setButtonText(tr("Pausing\xe2\x80\xa6"));
         repaint();
     }
 
@@ -3183,6 +3395,8 @@ public:
 
     void showProgress(const IndexRunner::Progress& p, const juce::String& eta)
     {
+        if (waitingForSpeed && p.speed == speed && p.workers > 0)
+            waitingForSpeed = false;
         last = p;
         errorText.clear();
         // rendered = done rendering, waiting for its CLAP embedding at the end of the round
@@ -3191,41 +3405,62 @@ public:
         repaint();
     }
 
+    void lookAndFeelChanged() override { relabel(); }
+
     void paint(juce::Graphics& g) override
     {
         const auto& p = paletteOf(*this);
-        auto r = getLocalBounds().reduced(28, 18);
 
         g.setColour(p.text);
         g.setFont(uiFont(22.0f, true));
-        g.drawText(paused ? "Indexing paused" : "Indexing your presets", r.removeFromTop(34), juce::Justification::centredLeft);
+        g.drawText(paused ? tr("Indexing paused") : tr("Indexing your presets"), titleArea, juce::Justification::centredLeft);
         g.setColour(p.muted);
         g.setFont(uiFont(14.0f));
-        g.drawFittedText("Every preset is played once through your Serum and fingerprinted, so the plugin can match "
-                         "sounds instantly later. It all runs on this computer.",
-                         r.removeFromTop(44), juce::Justification::topLeft, 2);
-        r.removeFromTop(10);
+        g.drawFittedText(tr("Every preset is played once through your Serum and fingerprinted, so the plugin can match "
+                            "sounds instantly later. It all runs on this computer."),
+                         descArea, juce::Justification::topLeft, 2, 1.0f);
 
-        // Warning banner
-        auto banner = r.removeFromTop(54);
+        // Speed: label left of the buttons, effect + live worker count below them
+        g.setColour(p.text);
+        g.setFont(uiFont(14.0f, true));
+        g.drawText(tr("Indexing speed"), speedLabelArea.withHeight(20), juce::Justification::centredLeft);
+        g.setColour(p.muted);
+        g.setFont(uiFont(11.5f));
+        g.drawFittedText(tr("affects whether you can use your PC meanwhile"),
+                         speedLabelArea.withTrimmedTop(20).withHeight(30).withTrimmedRight(10),
+                         juce::Justification::topLeft, 2, 1.0f);
+        juce::String caption = IndexSpeed::effect(speed);
+        const bool halted = paused || pausing;
+        if (!halted && waitingForSpeed)
+            caption << u8(" \xc2\xb7 ") << tr("applies from the next batch");
+        else if (!halted && last.workers > 0)
+            caption << u8(" \xc2\xb7 ") << trf("now {0} parallel workers", { juce::String(last.workers) });
+        g.setColour(p.muted);
+        g.setFont(uiFont(12.5f));
+        g.drawText(caption, speedCaptionArea, juce::Justification::centredLeft, true);
+
+        // Banner
+        auto banner = bannerArea;
         g.setColour(p.warning.withAlpha(p.dark ? 0.12f : 0.14f));
         g.fillRoundedRectangle(banner.toFloat(), 10.0f);
         g.setColour(p.warning);
         g.fillRoundedRectangle(banner.removeFromLeft(4).toFloat(), 2.0f);
         g.setColour(p.text);
         g.setFont(uiFont(14.0f, true));
-        auto bt = banner.reduced(14, 8);
-        g.drawText("Keep this window open until indexing finishes.", bt.removeFromTop(19), juce::Justification::centredLeft);
+        auto bt = banner.reduced(14, 9);
+        g.drawText(tr("Keep this window open while indexing runs."), bt.removeFromTop(19), juce::Justification::centredLeft);
+        bt.removeFromTop(3);
         g.setColour(p.muted);
         g.setFont(uiFont(13.0f));
-        g.drawText("The plugin only finds presets that are already indexed. You can pause and resume at any time.", bt,
-                   juce::Justification::centredLeft, true);
-        r.removeFromTop(22);
+        g.drawFittedText(tr("You can change the speed at any time, even now. Or close Setup: the plugin already finds the "
+                            "presets indexed so far, and running Setup again indexes the rest."),
+                         bt, juce::Justification::topLeft, 2, 1.0f);
 
         // Checklist
+        auto r = checklistArea;
         auto item = [&](int state, const juce::String& title, const juce::String& detail) {
-            auto row = r.removeFromTop(46);
-            auto dot = juce::Rectangle<float>((float) row.getX(), row.getY() + 3.0f, 22.0f, 22.0f);
+            auto row = r.removeFromTop(kRowH);
+            auto dot = juce::Rectangle<float>((float) row.getX(), row.getY() + 2.0f, 22.0f, 22.0f);
             if (state == 2)
             {
                 g.setColour(p.success);
@@ -3257,85 +3492,118 @@ public:
             g.drawText(detail, row.removeFromTop(18), juce::Justification::centredLeft, true);
         };
         const bool finished = last.done;
-        item(2, "Plugin installed", installedTo);
-        item(finished ? 2 : 1, "Index presets",
-             last.total > 0 ? withThousands(last.indexed) + " of " + withThousands(last.total) + " indexed" +
-                                  (last.failed > 0 ? u8(" \xc2\xb7 ") + juce::String(last.failed) + " could not be rendered" : juce::String())
-                            : "Scanning preset folders...");
+        item(2, tr("Plugin installed"), trMessage(installedTo));
+        item(finished ? 2 : 1, tr("Index presets"),
+             last.total > 0 ? trf("{0} of {1} indexed", { withThousands(last.indexed), withThousands(last.total) }) +
+                                  (last.failed > 0 ? trf(" \xc2\xb7 {0} could not be rendered", { juce::String(last.failed) }) : juce::String())
+                            : tr("Scanning preset folders..."));
 #if JUCE_MAC
-        item(finished ? 2 : 0, "Ready to use in any VST3 / AU DAW", "");
+        item(finished ? 2 : 0, tr("Ready to use in any VST3 / AU DAW"), "");
 #else
-        item(finished ? 2 : 0, "Ready to use in any VST3 DAW", "");
+        item(finished ? 2 : 0, tr("Ready to use in any VST3 DAW"), "");
 #endif
-        r.removeFromTop(16);
 
-        progressArea = r.removeFromTop(10);
-        r.removeFromTop(10);
-        auto info = r.removeFromTop(20);
         g.setColour(p.text);
         g.setFont(uiFont(13.0f, true));
-        g.drawText(progress >= 0.0 ? juce::String(juce::roundToInt(progress * 100.0)) + "%" : "", info, juce::Justification::centredLeft);
-        const bool halted = paused || pausing;
+        g.drawText(progress >= 0.0 ? juce::String(juce::roundToInt(progress * 100.0)) + "%" : "", infoArea, juce::Justification::centredLeft);
         g.setColour(halted ? p.warning : p.muted);
         g.setFont(uiFont(13.0f, halted));
-        g.drawText(pausing ? u8("Pausing\xe2\x80\xa6") : (paused ? "Paused" : etaText), info, juce::Justification::centredRight);
-        auto cur = r.removeFromTop(20);
+        g.drawText(pausing ? tr("Pausing\xe2\x80\xa6") : (paused ? tr("Paused") : etaText), infoArea, juce::Justification::centredRight);
         g.setColour(p.muted);
         g.setFont(uiFont(13.0f));
         if (errorText.isEmpty() && !halted)
-            g.drawText(last.current, cur, juce::Justification::centredLeft, true);
-        r.removeFromTop(6);
+            g.drawText(last.current, currentArea, juce::Justification::centredLeft, true);
 
         if (errorText.isNotEmpty())
         {
             g.setColour(p.danger);
-            g.drawFittedText(errorText, r.removeFromTop(40), juce::Justification::topLeft, 2);
+            g.drawFittedText(trMessage(errorText), statusArea.withHeight(40), juce::Justification::topLeft, 2);
         }
         else if (halted)
         {
             // yellow status strip, same style as the banner above
-            auto strip = r.removeFromTop(34);
+            auto strip = statusArea;
             g.setColour(p.warning.withAlpha(p.dark ? 0.12f : 0.14f));
             g.fillRoundedRectangle(strip.toFloat(), 8.0f);
             g.setColour(p.warning);
             g.fillRoundedRectangle(strip.removeFromLeft(4).toFloat(), 2.0f);
             g.setColour(p.text);
             g.setFont(uiFont(13.0f, true));
-            g.drawText(pausing ? u8("Pausing\xe2\x80\xa6 stopping the presets in progress.")
-                               : u8("Indexing is paused. Progress is saved \xe2\x80\x94 press Resume to continue."),
+            g.drawText(pausing ? tr("Pausing\xe2\x80\xa6 stopping the presets in progress.")
+                               : tr("Indexing is paused. Progress is saved \xe2\x80\x94 press Resume to continue."),
                        strip.reduced(12, 0), juce::Justification::centredLeft, true);
-            r.removeFromTop(10);
         }
-
-        g.setColour(p.muted);
-        g.setFont(uiFont(13.0f));
-        g.drawFittedText("This can take a while: every preset has to be played and analysed once, so the time depends on "
-                         "how many presets you have. It's what lets the plugin find matches instantly later.",
-                         r.removeFromTop(40), juce::Justification::topLeft, 2);
     }
 
     void resized() override
     {
-        // paint() lays out the text; it also sets progressArea, so do a dry layout here
         auto r = getLocalBounds().reduced(28, 18);
-        r.removeFromTop(34 + 44 + 10 + 54 + 22 + 46 * 3 + 16);
-        progressBar.setBounds(r.removeFromTop(10));
-        auto footer = getLocalBounds().reduced(28, 18).removeFromBottom(44);
-        pauseBtn.setBounds(footer.removeFromRight(130).reduced(0, 4));
+        auto footer = r.removeFromBottom(44);
+        pauseBtn.setBounds(footer.removeFromRight(juce::jmax(130, pauseBtn.getBestWidthForHeight(36) + 28)).reduced(0, 4));
         footer.removeFromRight(10);
-        skipBtn.setBounds(footer.removeFromRight(160).reduced(0, 4));
-        laterBtn.setBounds(footer.removeFromLeft(220).reduced(0, 8));
+        skipBtn.setBounds(footer.removeFromRight(juce::jmax(160, skipBtn.getBestWidthForHeight(36) + 28)).reduced(0, 4));
+        laterBtn.setBounds(footer.removeFromLeft(juce::jmax(220, laterBtn.getBestWidthForHeight(28) + 20)).reduced(0, 8));
+
+        titleArea = r.removeFromTop(34);
+        descArea = r.removeFromTop(44);
+        r.removeFromTop(8);
+
+        auto speedRow = r.removeFromTop(32);
+        speedRow.removeFromRight(38);  // room for the "i" button right after the speed buttons
+        const int labelW = juce::jmax(150, (int) uiFont(14.0f, true).getStringWidthFloat(tr("Indexing speed")) + 16);
+        speedLabelArea = speedRow.removeFromLeft(labelW).withHeight(54);  // label + 2-line hint under it
+        int wanted[3], sum = 0;
+        for (int i = 0; i < 3; ++i)
+            sum += (wanted[i] = juce::jmax(118, speedBtns[i].getBestWidthForHeight(32) + 28));
+        const float squeeze = juce::jmin(1.0f, (float) (speedRow.getWidth() - 12) / (float) sum);
+        for (int i = 0; i < 3; ++i)
+        {
+            speedBtns[i].setBounds(speedRow.removeFromLeft((int) (wanted[i] * squeeze)));
+            speedRow.removeFromLeft(6);
+        }
+        infoBtn.setBounds(speedRow.removeFromLeft(34).withSizeKeepingCentre(28, 28));
+        r.removeFromTop(4);
+        speedCaptionArea = r.removeFromTop(18).withTrimmedLeft(speedLabelArea.getWidth());
+        r.removeFromTop(12);
+
+        bannerArea = r.removeFromTop(74);
+        r.removeFromTop(14);
+        checklistArea = r.removeFromTop(kRowH * 3);
+        r.removeFromTop(12);
+        progressBar.setBounds(r.removeFromTop(10));
+        r.removeFromTop(10);
+        infoArea = r.removeFromTop(20);
+        currentArea = r.removeFromTop(20);
+        r.removeFromTop(6);
+        statusArea = r.removeFromTop(34);
     }
 
     double progress = -1.0;
 
 private:
+    void relabel()
+    {
+        for (int i = 0; i < IndexSpeed::kIds.size(); ++i)
+            speedBtns[i].setButtonText(IndexSpeed::label(IndexSpeed::kIds[i]));
+        infoBtn.setTooltip(tr("How the speed is chosen"));
+        pauseBtn.setButtonText(pausing ? tr("Pausing\xe2\x80\xa6") : (paused ? tr("Resume") : tr("Pause")));
+        skipBtn.setButtonText(tr("Continue anyway"));
+        skipBtn.setTooltip(tr("Stop indexing and use the plugin with the presets indexed so far"));
+        laterBtn.setButtonText(tr("Close and finish later"));
+        setSpeed(speed);
+        resized();
+    }
+
+    static constexpr int kRowH = 44;
     juce::ProgressBar progressBar { progress };
-    juce::TextButton pauseBtn { "Pause" }, skipBtn { "Continue anyway" }, laterBtn { "Close and finish later" };
+    juce::TextButton pauseBtn, skipBtn, laterBtn;
+    juce::TextButton speedBtns[3];
+    InfoButton infoBtn;
     IndexRunner::Progress last;
-    juce::String installedTo, etaText, errorText;
-    juce::Rectangle<int> progressArea;
-    bool paused = false, pausing = false;
+    juce::String installedTo, etaText, errorText, speed { "high" };
+    juce::Rectangle<int> titleArea, descArea, speedLabelArea, speedCaptionArea, bannerArea, checklistArea, infoArea,
+        currentArea, statusArea;
+    bool paused = false, pausing = false, waitingForSpeed = false;
 };
 
 // ---------------------------------------------------------------- Step 3
@@ -3346,6 +3614,7 @@ public:
 
     DonePage()
     {
+        finishBtn.setButtonText(tr("Finish"));
         styleButton(finishBtn, sf::kPrimary);
         finishBtn.onClick = [this] { if (onFinish) onFinish(); };
         addAndMakeVisible(finishBtn);
@@ -3354,14 +3623,23 @@ public:
     // total > 0 means indexing was cut short with "Continue anyway".
     void setSummary(int indexed, int skipped, int total = 0)
     {
-        if (total > 0)
-            summary = withThousands(indexed) + " of " + withThousands(total) + " presets indexed" +
-                      u8(" \xc2\xb7 ") + "the plugin searches only these for now";
-        else
-            summary = withThousands(indexed) + " presets indexed" +
-                      (skipped > 0 ? u8(" \xc2\xb7 ") + juce::String(skipped) + " skipped (silent or failed to render)" : juce::String());
+        nIndexed = indexed;
+        nSkipped = skipped;
+        nTotal = total;
         repaint();
     }
+
+    juce::String summary() const
+    {
+        if (nTotal > 0)
+            return trf("{0} of {1} presets indexed", { withThousands(nIndexed), withThousands(nTotal) }) + u8(" \xc2\xb7 ") +
+                   tr("the plugin searches only these for now");
+        return trf("{0} presets indexed", { withThousands(nIndexed) }) +
+               (nSkipped > 0 ? u8(" \xc2\xb7 ") + trf("{0} skipped (silent or failed to render)", { juce::String(nSkipped) })
+                             : juce::String());
+    }
+
+    void lookAndFeelChanged() override { finishBtn.setButtonText(tr("Finish")); }
 
     void paint(juce::Graphics& g) override
     {
@@ -3383,31 +3661,31 @@ public:
 
         g.setColour(p.text);
         g.setFont(uiFont(24.0f, true));
-        g.drawText("Serum Finder is ready", r.removeFromTop(34), juce::Justification::centred);
+        g.drawText(tr("Serum Finder is ready"), r.removeFromTop(34), juce::Justification::centred);
         g.setColour(p.muted);
         g.setFont(uiFont(14.0f));
-        g.drawText(summary, r.removeFromTop(22), juce::Justification::centred);
+        g.drawText(summary(), r.removeFromTop(22), juce::Justification::centred);
         r.removeFromTop(26);
 
         const juce::StringArray steps {
 #if JUCE_MAC
-            "Open your DAW (Logic Pro, Ableton, FL Studio, Reaper, Cubase, etc.) and rescan plugins if needed.",
-            "Load \"Serum Finder\" as an AU or VST3 instrument.",
+            tr("Open your DAW (Logic Pro, Ableton, FL Studio, Reaper, Cubase, etc.) and rescan plugins if needed."),
+            tr("Load \"Serum Finder\" as an AU or VST3 instrument."),
 #elif JUCE_WINDOWS
-            "Open your DAW (FL Studio, Ableton, Reaper, Cubase, Studio One, etc.) and scan for new VST3 plugins.",
-            "Load \"Serum Finder\" as a VST3 instrument (e.g. Channel Rack or Instrument track).",
+            tr("Open your DAW (FL Studio, Ableton, Reaper, Cubase, Studio One, etc.) and scan for new VST3 plugins."),
+            tr("Load \"Serum Finder\" as a VST3 instrument (e.g. Channel Rack or Instrument track)."),
 #else
-            "Open your DAW (Bitwig, Reaper, Ardour, Renoise, etc.) and rescan VST3 plugins.",
-            "Load \"Serum Finder\" as a VST3 instrument on an instrument track.",
+            tr("Open your DAW (Bitwig, Reaper, Ardour, Renoise, etc.) and rescan VST3 plugins."),
+            tr("Load \"Serum Finder\" as a VST3 instrument on an instrument track."),
 #endif
-            "Drop any sample into it and drag a matching preset straight into Serum.",
-            "Sound in your mix? Put \"Serum Finder Capture\" on it and press Record.",
+            tr("Drop any sample into it and drag a matching preset straight into Serum."),
+            tr("Sound in your mix? Put \"Serum Finder Capture\" on it and press Record."),
 #if JUCE_MAC
-            "No DAW open? Start the Serum Finder app from Applications or Launchpad."
+            tr("No DAW open? Start the Serum Finder app from Applications or Launchpad.")
 #elif JUCE_WINDOWS
-            "No DAW open? Start the Serum Finder app from the Desktop or the Start menu."
+            tr("No DAW open? Start the Serum Finder app from the Desktop or the Start menu.")
 #else
-            "No DAW open? Start Serum Finder from your applications menu."
+            tr("No DAW open? Start Serum Finder from your applications menu.")
 #endif
         };
         const int cardH = 36 + 38 * steps.size();
@@ -3428,13 +3706,13 @@ public:
             g.drawText(juce::String(i + 1), num, juce::Justification::centred);
             g.setColour(p.text);
             g.setFont(uiFont(14.0f));
-            g.drawText(steps[i], row.withTrimmedLeft(10), juce::Justification::centredLeft, true);
+            g.drawFittedText(steps[i], row.withTrimmedLeft(10), juce::Justification::centredLeft, 2, 0.9f);
         }
         g.setColour(p.muted);
         g.setFont(uiFont(13.0f));
-        g.drawText("New presets later? Run this setup again - only new ones get indexed.", r.removeFromTop(30),
+        g.drawText(tr("New presets later? Run this setup again - only new ones get indexed."), r.removeFromTop(30),
                    juce::Justification::centred);
-        g.drawText("News and updates: click the logo at the top, then Telegram Channel.", r.removeFromTop(20),
+        g.drawText(tr("News and updates: click the logo at the top, then Telegram Channel."), r.removeFromTop(20),
                    juce::Justification::centred);
     }
 
@@ -3445,8 +3723,8 @@ public:
     }
 
 private:
-    juce::TextButton finishBtn { "Finish" };
-    juce::String summary;
+    juce::TextButton finishBtn;
+    int nIndexed = 0, nSkipped = 0, nTotal = 0;
 };
 } // namespace
 
@@ -3456,7 +3734,7 @@ private:
 class ConfirmOverlay : public juce::Component
 {
 public:
-    enum class Kind { warning, info, error };
+    enum class Kind { warning, info, error, help };
 
     struct Spec
     {
@@ -3464,6 +3742,7 @@ public:
         juce::String title, message;
         juce::String primary { "OK" };  // safe / default action
         juce::String secondary;         // optional, drawn as a danger button on the left of primary
+        int width = 460;                // card width (wider for long explanations)
     };
 
     ConfirmOverlay()
@@ -3482,8 +3761,8 @@ public:
     {
         spec = s;
         onDone = std::move(done);
-        primaryBtn.setButtonText(spec.primary);
-        secondaryBtn.setButtonText(spec.secondary);
+        primaryBtn.setButtonText(tr(spec.primary.toRawUTF8()));
+        secondaryBtn.setButtonText(tr(spec.secondary.toRawUTF8()));
         secondaryBtn.setVisible(spec.secondary.isNotEmpty());
         setVisible(true);
         toFront(true);
@@ -3514,13 +3793,21 @@ public:
         g.drawRoundedRectangle(c.reduced(0.5f), 14.0f, 1.0f);
 
         // round badge with the kind's glyph
-        const auto tint = spec.kind == Kind::error ? p.danger : spec.kind == Kind::info ? p.success : p.warning;
+        const auto tint = spec.kind == Kind::error  ? p.danger
+                          : spec.kind == Kind::info ? p.success
+                          : spec.kind == Kind::help ? p.accent
+                                                    : p.warning;
         const auto badge = juce::Rectangle<float>(c.getX() + kPad, c.getY() + kPad, kBadge, kBadge);
         g.setColour(tint.withAlpha(p.dark ? 0.18f : 0.14f));
         g.fillEllipse(badge);
         g.setColour(tint);
         const auto ctr = badge.getCentre();
-        if (spec.kind == Kind::info)
+        if (spec.kind == Kind::help)
+        {
+            g.setFont(uiFont(kBadge * 0.55f, true));
+            g.drawText("i", badge.translated(0.0f, 0.5f), juce::Justification::centred);
+        }
+        else if (spec.kind == Kind::info)
         {
             juce::Path tick;
             tick.startNewSubPath(ctr.x - 6.0f, ctr.y + 0.5f);
@@ -3543,7 +3830,7 @@ public:
 
     void resized() override
     {
-        const int w = juce::jmin(460, getWidth() - 48);
+        const int w = juce::jmin(spec.width, getWidth() - 48);
         const int textX = kPad + (int) kBadge + 16;
         const int textW = w - textX - kPad;
         const int msgH = (int) std::ceil(messageLayout(textW).getHeight());
@@ -3620,8 +3907,10 @@ public:
     LogoLink() : juce::Button("About Serum Finder")
     {
         setMouseCursor(juce::MouseCursor::PointingHandCursor);
-        setTooltip("About Serum Finder");
+        setTooltip(tr("About Serum Finder"));
     }
+
+    void lookAndFeelChanged() override { setTooltip(tr("About Serum Finder")); }
 
     void paintButton(juce::Graphics& g, bool highlighted, bool down) override
     {
@@ -3630,6 +3919,26 @@ public:
         const auto& p = paletteOf(*this);  // drawn over the logo: an outline only, so it never dims it
         g.setColour(down ? p.accent : p.border);
         g.drawRoundedRectangle(getLocalBounds().toFloat().reduced(0.5f), 10.0f, 1.0f);
+    }
+};
+
+// "EN" / "RU" pill next to the theme toggle; a click opens English / Russian.
+class LanguageButton : public juce::Button
+{
+public:
+    LanguageButton() : juce::Button("Language") { setMouseCursor(juce::MouseCursor::PointingHandCursor); }
+
+    void paintButton(juce::Graphics& g, bool highlighted, bool down) override
+    {
+        const auto& p = paletteOf(*this);
+        auto r = getLocalBounds().toFloat().reduced(1.0f);
+        g.setColour(highlighted || down ? p.surfaceAlt.contrasting(0.05f) : p.surfaceAlt);
+        g.fillRoundedRectangle(r, r.getHeight() * 0.5f);
+        g.setColour(p.border);
+        g.drawRoundedRectangle(r.reduced(0.5f), r.getHeight() * 0.5f, 1.0f);
+        g.setColour(p.text);
+        g.setFont(uiFont(13.0f, true));
+        g.drawText(sfi18n::isRussian() ? "RU" : "EN", r, juce::Justification::centred);
     }
 };
 
@@ -3646,7 +3955,11 @@ public:
             sendLookAndFeelChange();
             repaint();
         };
+        themeToggle.setTooltip(tr("Switch light / dark theme"));
         addAndMakeVisible(themeToggle);
+        langButton.setTooltip(tr("Language"));
+        langButton.onClick = [this] { showLanguageMenu(); };
+        addAndMakeVisible(langButton);
         logoLink.onClick = [this] { showAbout(true); };
         addAndMakeVisible(logoLink);
         addAndMakeVisible(stepper);
@@ -3659,6 +3972,12 @@ public:
             runner != nullptr ? pauseIndexing() : startIndexing();
         };
         indexPage.onContinueAnyway = [this] { confirmContinueAnyway(); };
+        indexPage.setSpeed(IndexSpeed::load(setup.env.projectRoot));
+        indexPage.onSpeedChanged = [this](const juce::String& id) {
+            if (!IndexSpeed::save(setup.env.projectRoot, id))
+                indexPage.setError("Could not save the speed to " + setup.env.projectRoot.getChildFile("config.json").getFullPathName());
+        };
+        indexPage.onSpeedInfo = [this] { showSpeedInfo(); };
         indexPage.onFinishLater = [] { juce::JUCEApplication::getInstance()->systemRequestedQuit(); };
         done.onFinish = [] { juce::JUCEApplication::getInstance()->systemRequestedQuit(); };
         addAndMakeVisible(setup);
@@ -3684,9 +4003,11 @@ public:
         p.indexed = 1534;
         p.failed = 2;
         p.current = "[serum1] rendered: BASS - DANGEROUSLYFE.fxp";
+        p.workers = 14;
+        p.speed = "high";
         indexPage.setInstalledTo("Installed to C:/Program Files/Common Files/VST3");
         indexPage.setRunning(true);
-        indexPage.showProgress(p, "about 27 min left");
+        indexPage.showProgress(p, trf("about {0} left", { formatMinutes(27) }));
         done.setSummary(3999, 6);
         showStep(page);
     }
@@ -3715,6 +4036,7 @@ public:
         auto r = getLocalBounds();
         auto header = r.removeFromTop(kHeaderH);
         themeToggle.setBounds(header.removeFromRight(64).withSizeKeepingCentre(34, 34));
+        langButton.setBounds(header.removeFromRight(48).withSizeKeepingCentre(44, 30).translated(10, 0));
         // hit area = the drawn lockup (it is left-aligned at its height), not the whole header
         const auto la = logoArea();
         const float lockupW = juce::jmin(la.getWidth(), logo->lockupWidthForHeight(la.getHeight()));
@@ -3763,8 +4085,8 @@ public:
         if (setup.isPreparingPython())
         {
             ConfirmOverlay::Spec s;
-            s.title = "Setup is still installing components";
-            s.message = "Closing now stops the Python setup. You can run it again next time.";
+            s.title = tr("Setup is still installing components");
+            s.message = tr("Closing now stops the Python setup. You can run it again next time.");
             s.primary = "Keep installing";
             s.secondary = "Close anyway";
             dialog.show(s, [closeNow](bool keep) { if (!keep) closeNow(); });
@@ -3776,13 +4098,20 @@ public:
             return;
         }
         ConfirmOverlay::Spec s;
-        s.title = "Indexing isn't finished";
-        s.message = "Only " + withThousands(indexedSoFar()) + " of " + withThousands(totalPresets()) +
-                    " presets are indexed so far. The plugin won't find the others until indexing completes.\n\n"
-                    "You can resume later by running this setup again.";
+        s.title = tr("Indexing isn't finished");
+        s.message = trf("Only {0} of {1} presets are indexed so far. The plugin won't find the others until indexing completes.\n\n"
+                        "You can resume later by running this setup again.",
+                        { withThousands(indexedSoFar()), withThousands(totalPresets()) });
         s.primary = "Keep indexing";
         s.secondary = "Close anyway";
         dialog.show(s, [closeNow](bool keep) { if (!keep) closeNow(); });
+    }
+
+    void previewSpeedInfo() { showSpeedInfo(); }
+    void setDarkForPreview(bool dark)
+    {
+        if (dark != lf.isDark())
+            themeToggle.onClick();
     }
 
     // Design check only (`SerumFinderSetup.exe --preview-dialog [--dark]`): shows the close confirmation.
@@ -3799,6 +4128,46 @@ public:
     }
 
 private:
+    void showLanguageMenu()
+    {
+        juce::PopupMenu m;
+        m.setLookAndFeel(&lf);  // top-level menus ignore the window's look and feel otherwise
+        m.addItem(1, "English", true, !sfi18n::isRussian());
+        m.addItem(2, juce::String::fromUTF8("\xd0\xa0\xd1\x83\xd1\x81\xd1\x81\xd0\xba\xd0\xb8\xd0\xb9"), true, sfi18n::isRussian());
+        juce::Component::SafePointer<InstallerContentComponent> safe(this);
+        m.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&langButton), [safe](int result) {
+            if (safe == nullptr || result == 0)
+                return;
+            safe->setLanguage(result == 2);
+        });
+    }
+
+    void setLanguage(bool russian)
+    {
+        sfi18n::setRussian(russian);
+        sf::saveLanguagePreference(russian ? "ru" : "en");
+        themeToggle.setTooltip(tr("Switch light / dark theme"));
+        langButton.setTooltip(tr("Language"));
+        sendLookAndFeelChange();  // every page relabels its buttons in lookAndFeelChanged()
+        if (lastProgress.total > 0 && runner != nullptr)
+            onProgress(lastProgress);  // ETA text in the new language
+        resized();
+        repaint();
+    }
+
+    void showSpeedInfo()
+    {
+        if (dialog.isShowing())
+            return;
+        ConfirmOverlay::Spec s;
+        s.kind = ConfirmOverlay::Kind::help;
+        s.title = tr("How the speed is chosen");
+        s.message = IndexSpeed::explanation();
+        s.primary = "Got it";
+        s.width = 600;
+        dialog.show(s, [](bool) {});
+    }
+
     void showStep(int s)
     {
         stepper.setStep(s);
@@ -3837,8 +4206,8 @@ private:
         }
         ConfirmOverlay::Spec s;
         s.kind = ok ? ConfirmOverlay::Kind::info : ConfirmOverlay::Kind::error;
-        s.title = ok ? "Uninstalled" : "Uninstall failed";
-        s.message = msg + (ok ? "\n\nYour preset index in the project folder was kept." : "");
+        s.title = ok ? tr("Uninstalled") : tr("Uninstall failed");
+        s.message = trMessage(msg) + (ok ? tr("\n\nYour preset index in the project folder was kept.") : juce::String());
         dialog.show(s, [](bool) {});
     }
 
@@ -3876,12 +4245,11 @@ private:
             return;
         const int indexed = lastProgress.indexed, total = lastProgress.total;
         ConfirmOverlay::Spec s;
-        s.title = "Continue without the rest?";
-        s.message = (total > 0 ? "Only " + withThousands(indexed) + " of " + withThousands(total) + " presets are indexed. "
-                               : juce::String("Indexing hasn't finished. "))
-                    + "The plugin will search only among the presets indexed so far.\n\n"
-                      "To add the rest (or new preset folders) later, just run this setup again - "
-                      "it picks up where it left off.";
+        s.title = tr("Continue without the rest?");
+        s.message = (total > 0 ? trf("Only {0} of {1} presets are indexed. ", { withThousands(indexed), withThousands(total) })
+                               : tr("Indexing hasn't finished. "))
+                    + tr("The plugin will search only among the presets indexed so far.\n\n"
+                         "To add the rest (or new preset folders) later, just run this setup again - it picks up where it left off.");
         s.primary = "Keep indexing";
         s.secondary = "Continue anyway";
         juce::Component::SafePointer<InstallerContentComponent> safe(this);
@@ -3931,10 +4299,10 @@ private:
         if (doneThisRun >= needSamples && elapsedSec > 5.0)
         {
             const int minutes = (int) std::ceil((p.total - doneCount) * (elapsedSec / doneThisRun) / 60.0);
-            eta = "about " + juce::String(juce::jmax(1, minutes)) + " min left";
+            eta = trf("about {0} left", { formatMinutes(minutes) });
         }
         else
-            eta = "estimating time...";
+            eta = tr("estimating time...");
         indexPage.showProgress(p, eta);
     }
 
@@ -3964,8 +4332,9 @@ private:
     sf::LookAndFeel lf;
     static constexpr int kHeaderH = 80;
     juce::SharedResourcePointer<sf::Logo> logo;
-    juce::Rectangle<float> logoArea() const { return { 28.0f, (kHeaderH - 54) * 0.5f, (float) getWidth() - 28.0f - 80.0f, 54.0f }; }
+    juce::Rectangle<float> logoArea() const { return { 28.0f, (kHeaderH - 54) * 0.5f, (float) getWidth() - 28.0f - 130.0f, 54.0f }; }
     sf::ThemeToggle themeToggle;
+    LanguageButton langButton;
     LogoLink logoLink;
     std::unique_ptr<sf::AboutOverlay> about;  // shown over everything when the logo is clicked
     juce::TooltipWindow tooltipWindow { this, 500 };
@@ -3996,6 +4365,25 @@ public:
 
     void preview(int page) { content->previewPage(page); }
     void previewDialog(bool dark) { content->previewDialog(dark); }
+    void previewSpeedInfo() { content->previewSpeedInfo(); }
+    void setDarkForPreview(bool dark) { content->setDarkForPreview(dark); }
+
+    // Design check: `--snapshot out.png` renders the window content to a PNG and quits.
+    void snapshotAndQuit(const juce::File& out)
+    {
+        juce::Component::SafePointer<InstallerWindow> safe(this);
+        juce::Timer::callAfterDelay(700, [safe, out] {
+            if (safe != nullptr && safe->content != nullptr)
+            {
+                auto img = safe->content->createComponentSnapshot(safe->content->getLocalBounds(), true, 1.0f);
+                out.deleteFile();
+                juce::FileOutputStream os(out);
+                if (os.openedOk())
+                    juce::PNGImageFormat().writeImageToStream(img, os);
+            }
+            juce::JUCEApplication::getInstance()->systemRequestedQuit();
+        });
+    }
 
     void closeButtonPressed() override
     {
@@ -4038,11 +4426,19 @@ public:
             quit();
             return;
         }
+        // English unless the user picked Russian before (ui.json); --ru / --en override for design checks
+        sfi18n::setRussian(tokens.contains("--ru") || (!tokens.contains("--en") && sf::loadLanguagePreference() == "ru"));
         mainWindow = std::make_unique<InstallerWindow>();
         if (const int i = tokens.indexOf("--preview-page"); i >= 0 && i + 1 < tokens.size())
             mainWindow->preview(tokens[i + 1].getIntValue());
+        if (tokens.contains("--dark"))
+            mainWindow->setDarkForPreview(true);
         if (tokens.contains("--preview-dialog"))
             mainWindow->previewDialog(tokens.contains("--dark"));
+        if (tokens.contains("--preview-speed-info"))
+            mainWindow->previewSpeedInfo();
+        if (const int i = tokens.indexOf("--snapshot"); i >= 0 && i + 1 < tokens.size())
+            mainWindow->snapshotAndQuit(juce::File(tokens[i + 1].unquoted()));
     }
 
     void systemRequestedQuit() override
