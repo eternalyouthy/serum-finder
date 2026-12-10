@@ -107,14 +107,20 @@ inline void saveDarkPreference(bool dark)
     f.replaceWithText(juce::JSON::toString(v, false));
 }
 
-// UI language ("en" by default, "ru"), shared by Setup and the plugin through ui.json.
+// UI language ("en" / "ru"), shared by Setup and the plugin through ui.json. Until the user picks
+// one, it follows the system's display language: Russian for a Russian Windows / macOS UI,
+// English for any other language.
 inline juce::String loadLanguagePreference()
 {
     auto v = juce::JSON::parse(uiSettingsFile());
     if (auto* obj = v.getDynamicObject())
-        if (obj->getProperty("language").toString() == "ru")
-            return "ru";
-    return "en";
+    {
+        const auto saved = obj->getProperty("language").toString();
+        if (saved == "ru" || saved == "en")
+            return saved;
+    }
+    // "ru", "ru-RU", "ru_RU" ... (UI language, not the regional format)
+    return juce::SystemStats::getDisplayLanguage().trim().toLowerCase().startsWith("ru") ? "ru" : "en";
 }
 
 inline void saveLanguagePreference(const juce::String& lang)

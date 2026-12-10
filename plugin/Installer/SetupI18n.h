@@ -1,7 +1,8 @@
 #pragma once
 
-// Setup UI language: English by default, Russian on request (header button next to the theme
-// toggle, remembered in ui.json as "language"). tr("English text") returns the Russian text when
+// Setup UI language: Russian when the system's display language is Russian, else English, until
+// the user picks one with the header button next to the theme toggle (remembered in ui.json as
+// "language", see sf::loadLanguagePreference). tr("English text") returns the Russian text when
 // Russian is on and the string is in the table below; anything else stays English, so technical
 // error messages and paths never break. Keys are the exact English strings used in Main.cpp:
 // change both together. This file is UTF-8 (MSVC builds with /utf-8).
