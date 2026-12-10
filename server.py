@@ -193,6 +193,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from config import (
+    INDEXING_SPEEDS,
     PROJECT_ROOT,
     AppConfig,
     PresetLibraryConfig,
@@ -200,8 +201,10 @@ from config import (
     detect_default_paths,
     load_config,
     norm_path_key,
+    read_indexing_speed,
     resolve_path,
     save_config,
+    write_indexing_speed,
 )
 from src.embedder import AudioTooLongError, ClapEmbedder, InvalidAudioError
 from src.index_eta import IndexEta
@@ -242,6 +245,7 @@ _index_status: dict[str, Any] = {
     "failed": 0,
     "pending": 0,
     "current_preset": "",
+    "workers": 0,  # parallel render workers in the current round (0 = not rendering)
     "logs": [],
 }
 
@@ -328,6 +332,10 @@ class SearchPathRequest(BaseModel):
 
 class RenderPresetRequest(BaseModel):
     path: str
+
+
+class IndexSpeedRequest(BaseModel):
+    speed: str
 
 
 class IndexStartRequest(BaseModel):
@@ -733,6 +741,7 @@ def start_indexing(req: IndexStartRequest | None = None) -> dict[str, Any]:
         _index_status["running"] = True
         _index_status.update(seed_counts)
         _index_status["current_preset"] = "Scanning libraries..."
+        _index_status["workers"] = 0
         _index_status["logs"] = ["Starting indexing job..."]
         _index_eta = IndexEta()
         _index_eta.update(seed_counts.get("pending", 0))
@@ -740,7 +749,7 @@ def start_indexing(req: IndexStartRequest | None = None) -> dict[str, Any]:
 
     def _progress_cb(info: dict[str, Any]) -> None:
         with _state_lock:
-            for key in ("total", "indexed", "rendered", "failed", "pending", "current_preset"):
+            for key in ("total", "indexed", "rendered", "failed", "pending", "current_preset", "workers"):
                 if key in info:
                     _index_status[key] = info[key]
             if "pending" in info:
@@ -772,6 +781,7 @@ def start_indexing(req: IndexStartRequest | None = None) -> dict[str, Any]:
             with _state_lock:
                 _index_status["running"] = False
                 _index_status["current_preset"] = ""
+                _index_status["workers"] = 0
 
     _index_thread = threading.Thread(target=_worker, daemon=True)
     _index_thread.start()
@@ -789,14 +799,33 @@ def stop_indexing() -> dict[str, Any]:
     return {"stopping": was_running}
 
 
+@app.post("/index/speed")
+def set_index_speed(req: IndexSpeedRequest) -> dict[str, Any]:
+    """Indexing speed (half / high / max). Allowed while indexing runs: applies from the next batch."""
+    speed = (req.speed or "").strip().lower()
+    if speed not in INDEXING_SPEEDS:
+        raise HTTPException(status_code=400, detail=f"Invalid speed {req.speed!r}; expected one of {list(INDEXING_SPEEDS)}.")
+    with _state_lock:
+        try:
+            write_indexing_speed(speed)
+        except (OSError, ValueError, UnicodeDecodeError) as exc:
+            raise HTTPException(status_code=500, detail=f"Could not save the speed to config.json: {exc}") from exc
+        # The running indexer shares this config object: its CPU budget must follow the speed too
+        _config.render_workers = 0
+    _append_log(f"Indexing speed set to {speed}; applies from the next batch.")
+    return {"speed": speed}
+
+
 @app.get("/index/status")
 def index_status() -> dict[str, Any]:
+    speed = read_indexing_speed()  # Setup may change it too
     with _state_lock:
         if _index_status["running"]:
             status = dict(_index_status)
             status["logs"] = list(_index_status.get("logs", []))
             # seconds left (0 = saving the index), None while the speed is still being measured
             status["eta_seconds"] = _index_eta.eta_seconds()
+            status["speed"] = speed
             return status
         cfg = _config
 
@@ -807,6 +836,7 @@ def index_status() -> dict[str, Any]:
             status.update(db_counts)
         status["logs"] = list(_index_status.get("logs", []))
         status["eta_seconds"] = _index_eta.eta_seconds() if status["running"] else None
+        status["speed"] = speed
         return status
 
 

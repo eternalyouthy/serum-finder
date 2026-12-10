@@ -70,6 +70,26 @@ def read_indexing_speed(config_path: Path | None = None) -> str:
     return normalize_indexing_speed(raw.get("indexing_speed") if isinstance(raw, dict) else None)
 
 
+def write_indexing_speed(speed: str, config_path: Path | None = None) -> str:
+    """Store the speed in config.json, keeping every other key; the indexer picks it up before its
+    next batch. A hand-set "render_workers" (the old way to go faster) would override the CPU part
+    of every speed, so the user's choice replaces it (Setup does the same)."""
+    speed = normalize_indexing_speed(speed)
+    target = config_path or DEFAULT_CONFIG_PATH
+    raw: Any = {}
+    if target.exists():
+        # Unreadable right now: never replace the user's config with a stub
+        raw = json.loads(target.read_text(encoding="utf-8-sig"))
+        if not isinstance(raw, dict):
+            raise ValueError(f"{target} is not a JSON object")
+    raw["indexing_speed"] = speed
+    raw.pop("render_workers", None)
+    tmp = target.with_name(target.name + ".tmp")
+    tmp.write_text(json.dumps(raw, indent=2), encoding="utf-8")
+    atomic_replace(tmp, target)
+    return speed
+
+
 def cpu_workers_for_speed(speed: str, threads: int) -> int:
     speed = normalize_indexing_speed(speed)
     if speed == "max":

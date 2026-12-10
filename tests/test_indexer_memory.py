@@ -202,5 +202,57 @@ class TestSpeedChangesWhileIndexing(unittest.TestCase):
             self.assertEqual(fresh._worker_mem_estimate({"serum1", "serum2"}), cfg_mod.RENDER_WORKER_MEM_BYTES_BY_SYNTH["serum2"])
 
 
+class TestSpeedFromTheApp(unittest.TestCase):
+    """The desktop app / plugin sets the speed through the backend (POST /index/speed)."""
+
+    def test_write_keeps_other_keys_and_drops_render_workers(self) -> None:
+        import json
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            path.write_text(json.dumps({"serum1_plugin_path": "C:/x.dll", "render_workers": 16}), encoding="utf-8")
+            self.assertEqual(cfg_mod.write_indexing_speed("max", path), "max")
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(raw["indexing_speed"], "max")
+            self.assertEqual(raw["serum1_plugin_path"], "C:/x.dll")
+            self.assertNotIn("render_workers", raw)
+            self.assertEqual(cfg_mod.read_indexing_speed(path), "max")
+            # Unknown values fall back to the default instead of being stored
+            self.assertEqual(cfg_mod.write_indexing_speed("turbo", path), cfg_mod.DEFAULT_INDEXING_SPEED)
+
+    def test_unreadable_config_is_never_replaced(self) -> None:
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            path.write_text("{ half-written", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                cfg_mod.write_indexing_speed("half", path)
+            self.assertEqual(path.read_text(encoding="utf-8"), "{ half-written")
+
+    def test_endpoint(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+
+        from fastapi import HTTPException
+
+        import server as srv
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            path.write_text("{}", encoding="utf-8")
+            with mock.patch.object(cfg_mod, "DEFAULT_CONFIG_PATH", path), \
+                    mock.patch.object(srv._config, "render_workers", 12):
+                self.assertEqual(srv.set_index_speed(srv.IndexSpeedRequest(speed="Half"))["speed"], "half")
+                self.assertEqual(srv._config.render_workers, 0)
+                self.assertEqual(srv.index_status()["speed"], "half")
+                with self.assertRaises(HTTPException):
+                    srv.set_index_speed(srv.IndexSpeedRequest(speed="turbo"))
+
+
 if __name__ == "__main__":
     unittest.main()
