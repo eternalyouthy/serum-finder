@@ -475,9 +475,24 @@ BackendDiscovery discoveryFor(const juce::File& root, bool dev)
     return info;
 }
 
+// Same Serum Finder folder? The backend reports Python's Path.resolve(), which follows junctions
+// and symlinks (AppData moved to another drive, a symlinked home, /private on macOS), so the
+// strings can differ for the very same install. Then compare the server.py file itself: file index
+// / inode (unique per volume) + size + modification time. Never reject our own backend for that.
 bool sameDir(const juce::String& a, const juce::File& b)
 {
-    return juce::File::isAbsolutePath(a) && juce::File(a) == b;
+    if (!juce::File::isAbsolutePath(a))
+        return false;
+    const juce::File dirA(a);
+    if (dirA == b)
+        return true;
+    const auto sa = dirA.getChildFile("server.py");
+    const auto sb = b.getChildFile("server.py");
+    if (!sa.existsAsFile() || !sb.existsAsFile())
+        return false;
+    const auto idA = sa.getFileIdentifier();
+    return idA != 0 && idA == sb.getFileIdentifier() && sa.getSize() == sb.getSize()
+           && sa.getLastModificationTime() == sb.getLastModificationTime();
 }
 } // namespace
 
