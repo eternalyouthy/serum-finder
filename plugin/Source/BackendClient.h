@@ -90,6 +90,8 @@ public:
     bool startIndexing(bool retryFailed, juce::String& outError) const;
     bool stopIndexing(juce::String& outError) const;
     bool getIndexStatus(juce::var& outJson) const;
+    // "half" / "high" / "max"; allowed while indexing runs (applies from the next batch)
+    bool setIndexingSpeed(const juce::String& speed, juce::String& outError) const;
     bool revealFile(const juce::String& path) const;
 
 private:

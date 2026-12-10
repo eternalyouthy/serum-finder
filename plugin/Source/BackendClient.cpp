@@ -884,6 +884,19 @@ bool BackendClient::getIndexStatus(juce::var& outJson) const
     return httpGetJson("/index/status", outJson, 3000);
 }
 
+bool BackendClient::setIndexingSpeed(const juce::String& speed, juce::String& outError) const
+{
+    auto* obj = new juce::DynamicObject();
+    obj->setProperty("speed", speed);
+    juce::var resp;
+    if (!httpPostJson("/index/speed", juce::var(obj), resp, 5000))
+    {
+        outError = detailFrom(resp, "Could not change the indexing speed.");
+        return false;
+    }
+    return true;
+}
+
 bool BackendClient::renderPreset(const juce::File& presetFile, juce::File& outWav, juce::String& outError) const
 {
     auto* obj = new juce::DynamicObject();

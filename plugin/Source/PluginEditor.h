@@ -406,6 +406,11 @@ private:
     void startIndexingAsync();
     void stopIndexingAsync();
     void pollIndexStatusAsync();
+    // Indexing speed (SFIndexSpeed.h): stored by the backend, applied from the next batch
+    void setIndexSpeedAsync(const juce::String& speed);
+    void updateSpeedUi();
+    void updateIndexButtons();  // Start / Resume / Pause text, role and enabled state
+    void showSpeedInfo(bool shouldShow);
     void browseForFile(juce::TextEditor& target, const juce::String& title, const juce::String& patterns);
     void browseForFolder(juce::TextEditor& target, const juce::String& title);
 
@@ -438,6 +443,10 @@ private:
     // Header (logo + title is a button that opens the About panel)
     std::unique_ptr<BrandButton> brandButton;
     std::unique_ptr<sf::AboutOverlay> aboutOverlay;  // SFAbout.h
+    class SpeedInfoButton;
+    class SpeedInfoOverlay;
+    class SpeedSelector;
+    std::unique_ptr<SpeedInfoOverlay> speedInfoOverlay;
     struct ClickListener : juce::MouseListener
     {
         std::function<void()> onClick;
@@ -510,9 +519,25 @@ private:
     std::unique_ptr<LibrariesListModel> librariesModel;
     juce::ListBox librariesListBox;
 
-    juce::TextButton startIndexBtn { "Start / Resume Indexing" };
-    juce::TextButton stopIndexBtn { "Stop" };
-    juce::ToggleButton retryFailedToggle { "Retry Failed" };
+    // One button: Start / Resume while idle, Pause while indexing (the next start continues
+    // where it stopped, so a separate Stop would do the same thing).
+    juce::TextButton startIndexBtn { "Start indexing" };
+    bool pauseRequested { false };
+    int indexedCount { 0 }, pendingCount { 0 };
+    juce::ToggleButton retryFailedToggle { "Retry failed" };
+    juce::Rectangle<int> indexPanelBounds;  // the card behind speed, button, progress and status
+
+    // Indexing speed: Half / Almost max / Maximum, left to right (same as in Setup)
+    juce::Label speedTitleLbl { {}, "Indexing speed" };
+    std::unique_ptr<SpeedInfoButton> speedInfoBtn;
+    std::unique_ptr<SpeedSelector> speedSelector;
+    juce::Label speedCaptionLbl;
+    juce::String indexSpeed { "high" };
+    int indexWorkers { 0 };            // live, from /index/status while rendering
+    int speedRequestsInFlight { 0 };   // status polls must not undo a click that is still being saved
+    int speedRequestSeq { 0 };
+    juce::uint32 speedChangedAtMs { 0 };
+    juce::String speedError;
 
     double indexProgressValue { 0.0 };
     juce::ProgressBar indexProgressBar { indexProgressValue };

@@ -1,6 +1,7 @@
 #include "PluginEditor.h"
 #include "SFLogo.h"
 #include "SFAbout.h"
+#include "SFIndexSpeed.h"
 #include <cmath>
 
 // Set by StandaloneHooks.cpp in the desktop app; stays null inside a DAW (PlaybackDevice.h).
@@ -1275,6 +1276,242 @@ private:
     bool dragMovedEnough { false };
 };
 
+namespace
+{
+juce::String speedLabel(const juce::String& speed)
+{
+    return speed == "max" ? "Maximum" : speed == "half" ? "Half" : "Almost max";
+}
+
+juce::String speedEffect(const juce::String& speed)
+{
+    return speed == "max"    ? "Fastest. The computer is hard to use meanwhile: best overnight."
+           : speed == "half" ? "Slower, but you can keep working: the DAW stays responsive."
+                             : "Fast. Video, browser and chats still work, nothing heavier.";
+}
+
+// What each mode does, with this computer's numbers (the same text as in Setup's "i" dialog).
+juce::String speedExplanation()
+{
+    namespace is = sf::indexspeed;
+    const int t = is::threads();
+    const double ram = is::ramGb();
+    auto gb = [](double v) { return juce::String(v, 1); };
+    const auto bullet = juce::String::fromUTF8("\xe2\x80\xa2 ");
+    juce::String s;
+    s << "Indexing plays every preset in its own copy of Serum (a \"worker\"). More workers at once = faster, "
+         "but more CPU and RAM. Before every batch of presets Serum Finder checks the free RAM and starts as many "
+         "workers as the chosen mode allows: the smaller of the CPU and the RAM limit.\n\n"
+      << "This PC: " << t << " threads, " << juce::roundToInt(ram) << " GB RAM. One worker needs about 0.9 GB with "
+         "Serum 1 and up to 2.5 GB with Serum 2 (measured while indexing).\n\n"
+      << bullet << "Half: half the threads = " << is::cpuWorkers("half", t) << " workers, and at most half of the free RAM "
+         "(at least " << gb(is::keepFreeGb("half", ram)) << " GB stays free). Slower, but you can keep working; the DAW "
+         "stays responsive.\n"
+      << bullet << "Almost max (default): " << is::cpuWorkers("high", t) << " workers (threads - " << is::highDrop(t)
+      << "), keeps " << gb(is::keepFreeGb("high", ram)) << " GB RAM free. Video, browser and chats still work, nothing "
+         "heavier.\n"
+      << bullet << "Maximum: threads - 1 = " << is::cpuWorkers("max", t) << " workers, keeps "
+      << gb(is::keepFreeGb("max", ram)) << " GB RAM free. Fastest; the computer is hard to use meanwhile. Good for "
+         "overnight.\n\n"
+      << "You can switch the speed at any time, also while indexing runs: it applies from the next batch (a few "
+         "seconds). Stop whenever you like; Start / Resume Indexing later continues where it stopped.";
+    return s;
+}
+} // namespace
+
+// Under the speed choice, short enough for one line next to it
+static juce::String speedShort(const juce::String& speed)
+{
+    return speed == "max" ? "PC is hard to use, best overnight"
+           : speed == "half" ? "You can keep working"
+                             : "Video and browser still work";
+}
+
+// Round "i" next to "Indexing speed" (same look as in Setup)
+class SerumFinderAudioProcessorEditor::SpeedInfoButton : public juce::Button
+{
+public:
+    SpeedInfoButton() : juce::Button("Indexing speed info") { setMouseCursor(juce::MouseCursor::PointingHandCursor); }
+
+    void paintButton(juce::Graphics& g, bool highlighted, bool down) override
+    {
+        auto r = getLocalBounds().toFloat().reduced(1.5f);
+        g.setColour(highlighted || down ? gPal.accent.withAlpha(0.16f) : gPal.surfaceAlt);
+        g.fillEllipse(r);
+        g.setColour(highlighted ? gPal.accent : gPal.border);
+        g.drawEllipse(r.reduced(0.5f), 1.0f);
+        g.setColour(highlighted ? gPal.accent : gPal.text);
+        g.setFont(juce::Font(juce::FontOptions(r.getHeight() * 0.62f, juce::Font::bold)));
+        g.drawText("i", r.translated(0.0f, 0.5f), juce::Justification::centred);
+    }
+};
+
+// Half | Almost max | Maximum as one segmented control: a track with the chosen option filled in
+// the accent colour, like the Search / Libraries tabs in the header.
+class SerumFinderAudioProcessorEditor::SpeedSelector : public juce::Component,
+                                                       public juce::SettableTooltipClient
+{
+public:
+    std::function<void(const juce::String&)> onChange;
+
+    SpeedSelector() { setMouseCursor(juce::MouseCursor::PointingHandCursor); }
+
+    void setSelected(const juce::String& id)
+    {
+        if (id != selected)
+        {
+            selected = id;
+            repaint();
+        }
+    }
+
+    void paint(juce::Graphics& g) override
+    {
+        const auto& ids = sf::indexspeed::ids();
+        auto track = getLocalBounds().toFloat().reduced(0.5f);
+        constexpr float radius = 8.0f;
+        g.setColour(gPal.surfaceAlt);
+        g.fillRoundedRectangle(track, radius);
+        g.setColour(gPal.border);
+        g.drawRoundedRectangle(track, radius, 1.0f);
+
+        for (int i = 0; i < ids.size(); ++i)
+        {
+            const auto seg = segment(i).toFloat();
+            const bool sel = ids[i] == selected;
+            const bool hov = i == hovered && !sel;
+            if (sel || hov)
+            {
+                g.setColour(sel ? gPal.accent : gPal.text.withAlpha(gPal.dark ? 0.07f : 0.06f));
+                g.fillRoundedRectangle(seg.reduced(3.0f), radius - 3.0f);
+            }
+            else if (i > 0 && ids[i - 1] != selected)
+            {
+                // thin divider between two options that are not chosen
+                g.setColour(gPal.border);
+                g.fillRect(seg.getX() - 0.5f, seg.getY() + 8.0f, 1.0f, seg.getHeight() - 16.0f);
+            }
+            g.setColour(sel ? gPal.accentText : (hov ? gPal.text : gPal.text.withAlpha(0.78f)));
+            g.setFont(juce::Font(juce::FontOptions(13.5f, sel ? juce::Font::bold : juce::Font::plain)));
+            g.drawText(speedLabel(ids[i]), seg.toNearestInt(), juce::Justification::centred, false);
+        }
+    }
+
+    void mouseMove(const juce::MouseEvent& e) override { setHovered(indexAt(e.x)); }
+    void mouseExit(const juce::MouseEvent&) override { setHovered(-1); }
+
+    void mouseUp(const juce::MouseEvent& e) override
+    {
+        const int i = indexAt(e.x);
+        if (e.mouseWasClicked() && getLocalBounds().contains(e.getPosition()) && i >= 0 && onChange)
+            onChange(sf::indexspeed::ids()[i]);
+    }
+
+private:
+    juce::Rectangle<int> segment(int i) const
+    {
+        const int n = sf::indexspeed::ids().size();
+        const int x0 = getWidth() * i / n, x1 = getWidth() * (i + 1) / n;
+        return { x0, 0, x1 - x0, getHeight() };
+    }
+
+    int indexAt(int x) const
+    {
+        const int n = sf::indexspeed::ids().size();
+        return getWidth() > 0 ? juce::jlimit(0, n - 1, x * n / getWidth()) : -1;
+    }
+
+    void setHovered(int i)
+    {
+        if (i == hovered)
+            return;
+        hovered = i;
+        setTooltip(i >= 0 ? speedEffect(sf::indexspeed::ids()[i]) + " You can change it while indexing runs."
+                          : juce::String());
+        repaint();
+    }
+
+    juce::String selected { "high" };
+    int hovered { -1 };
+};
+
+// Card over the dimmed window explaining the speed modes. Got it, Esc or a click outside closes it.
+class SerumFinderAudioProcessorEditor::SpeedInfoOverlay : public juce::Component
+{
+public:
+    explicit SpeedInfoOverlay(SerumFinderAudioProcessorEditor& ownerRef) : owner(ownerRef)
+    {
+        setWantsKeyboardFocus(true);
+        okBtn.getProperties().set(sf::kRole, sf::kPrimary);
+        okBtn.onClick = [this] { owner.showSpeedInfo(false); };
+        addAndMakeVisible(okBtn);
+    }
+
+    void resized() override
+    {
+        auto card = cardBounds();
+        okBtn.setBounds(card.reduced(kPad).removeFromBottom(kButtonH).removeFromRight(110));
+    }
+
+    void paint(juce::Graphics& g) override
+    {
+        g.fillAll(juce::Colours::black.withAlpha(gPal.dark ? 0.55f : 0.35f));
+        auto card = cardBounds();
+        g.setColour(gPal.surface);
+        g.fillRoundedRectangle(card.toFloat(), 12.0f);
+        g.setColour(gPal.border);
+        g.drawRoundedRectangle(card.toFloat().reduced(0.5f), 12.0f, 1.0f);
+
+        auto r = card.reduced(kPad);
+        g.setColour(gPal.text);
+        g.setFont(juce::Font(juce::FontOptions(17.0f, juce::Font::bold)));
+        g.drawText("Indexing speed", r.removeFromTop(kTitleH), juce::Justification::centredLeft);
+        r.removeFromTop(kGap);
+        layoutBody(r.getWidth()).draw(g, r.removeFromTop(bodyHeight(r.getWidth())).toFloat());
+    }
+
+    void mouseDown(const juce::MouseEvent& e) override
+    {
+        if (!cardBounds().contains(e.getPosition()))
+            owner.showSpeedInfo(false);
+    }
+
+    bool keyPressed(const juce::KeyPress& key) override
+    {
+        if (key == juce::KeyPress::escapeKey || key == juce::KeyPress::returnKey)
+        {
+            owner.showSpeedInfo(false);
+            return true;
+        }
+        return false;
+    }
+
+private:
+    static constexpr int kPad = 22, kTitleH = 26, kGap = 12, kButtonH = 32;
+
+    juce::TextLayout layoutBody(int width) const
+    {
+        juce::AttributedString text;
+        text.append(speedExplanation(), juce::Font(juce::FontOptions(13.5f)), gPal.text);
+        text.setLineSpacing(2.0f);
+        juce::TextLayout layout;
+        layout.createLayout(text, (float) juce::jmax(100, width));
+        return layout;
+    }
+
+    int bodyHeight(int width) const { return (int) std::ceil(layoutBody(width).getHeight()); }
+
+    juce::Rectangle<int> cardBounds() const
+    {
+        const int w = juce::jmin(600, getWidth() - 40);
+        const int h = kPad + kTitleH + kGap + bodyHeight(w - 2 * kPad) + 18 + kButtonH + kPad;
+        return getLocalBounds().withSizeKeepingCentre(w, juce::jmin(h, getHeight() - 24));
+    }
+
+    SerumFinderAudioProcessorEditor& owner;
+    juce::TextButton okBtn { "Got it" };
+};
+
 SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudioProcessor& p)
     : AudioProcessorEditor(&p), audioProcessor(p), uiState(p.getUiState())
 {
@@ -1510,13 +1747,37 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     createLibBtn.onClick = [this] { createNewFolderInteractive(); };
     detectPathsBtn.onClick = [this] { autoDetectPathsAsync(); };
     saveConfigBtn.onClick = [this] { saveConfigAsync(); };
-    startIndexBtn.onClick = [this] { startIndexingAsync(); };
-    stopIndexBtn.onClick = [this] { stopIndexingAsync(); };
+    startIndexBtn.onClick = [this] {
+        if (!isIndexing)
+        {
+            startIndexingAsync();
+            return;
+        }
+        // Pause = stop after the presets already rendering; Resume continues from there
+        pauseRequested = true;
+        updateIndexButtons();
+        stopIndexingAsync();
+    };
 
-    for (auto* btn : { &addLibBtn, &createLibBtn, &detectPathsBtn, &saveConfigBtn, &startIndexBtn, &stopIndexBtn })
+    for (auto* btn : { &addLibBtn, &createLibBtn, &detectPathsBtn, &saveConfigBtn, &startIndexBtn })
         addChildComponent(*btn);
     retryFailedToggle.setTooltip("Re-render presets that failed during previous indexing runs.");
     addChildComponent(retryFailedToggle);
+
+    speedTitleLbl.setTooltip("Affects whether you can use your PC while indexing runs");
+    speedTitleLbl.setBorderSize(juce::BorderSize<int>(0));
+    addChildComponent(speedTitleLbl);
+    speedInfoBtn = std::make_unique<SpeedInfoButton>();
+    speedInfoBtn->setTooltip("What the speeds mean and how the number of workers is calculated");
+    speedInfoBtn->onClick = [this] { showSpeedInfo(true); };
+    addChildComponent(*speedInfoBtn);
+    speedSelector = std::make_unique<SpeedSelector>();
+    speedSelector->onChange = [this](const juce::String& id) { setIndexSpeedAsync(id); };
+    addChildComponent(*speedSelector);
+    speedCaptionLbl.setFont(juce::Font(juce::FontOptions(13.0f)));
+    speedCaptionLbl.setJustificationType(juce::Justification::centredLeft);
+    speedCaptionLbl.setBorderSize(juce::BorderSize<int>(0));
+    addChildComponent(speedCaptionLbl);
 
     librariesModel = std::make_unique<LibrariesListModel>(*this);
     librariesListBox.setModel(librariesModel.get());
@@ -1526,6 +1787,7 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     addChildComponent(indexProgressBar);
     indexStatsLabel.setColour(juce::Label::textColourId, kTextMuted);
     indexStatsLabel.setText("Index idle.", juce::dontSendNotification);
+    indexStatsLabel.setBorderSize(juce::BorderSize<int>(0));
     addChildComponent(indexStatsLabel);
 
     indexLogBox.setMultiLine(true);
@@ -1535,11 +1797,10 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
 
     for (auto* b : { &browseAudioBtn, &clearInputBtn, static_cast<juce::TextButton*>(&recordBtn), static_cast<juce::TextButton*>(&pauseRecordBtn), static_cast<juce::TextButton*>(&recordSourceBtn), &playbackDeviceBtn, &addLibBtn, &createLibBtn, &detectPathsBtn, &saveConfigBtn })
         b->getProperties().set(sf::kRole, sf::kGhost);
-    startIndexBtn.getProperties().set(sf::kRole, sf::kPrimary);
-    stopIndexBtn.getProperties().set(sf::kRole, sf::kDanger);
-    stopIndexBtn.setEnabled(false);
+    updateIndexButtons();
     applyThemeColours(gPal);
     sendLookAndFeelChange();  // slider text boxes were created before they had a parent with our look
+    updateSpeedUi();
 
     populateLocalDefaults();
     if (uiState->loadedSampleFile.existsAsFile()
@@ -1570,6 +1831,7 @@ SerumFinderAudioProcessorEditor::~SerumFinderAudioProcessorEditor()
     stopTimer();
     playbackFollower.reset();
     historyPanel.reset();
+    speedInfoOverlay.reset();
     liveEditors().removeAllInstancesOf(this);
     resultsListBox.setModel(nullptr);
     librariesListBox.setModel(nullptr);
@@ -1645,6 +1907,7 @@ void SerumFinderAudioProcessorEditor::applyThemeColours(const sf::Palette& oldPa
     for (auto* l : { &s1PluginLbl, &s2PluginLbl, &libsHeaderLbl })
         l->setColour(juce::Label::textColourId, kTextMain);
     longAudioHintLabel.setColour(juce::Label::textColourId, gPal.accent);
+    updateSpeedUi();
 }
 
 bool SerumFinderAudioProcessorEditor::shouldShowLongAudioHint() const
@@ -1697,6 +1960,16 @@ void SerumFinderAudioProcessorEditor::scheduleSelectionSearch()
 void SerumFinderAudioProcessorEditor::paint(juce::Graphics& g)
 {
     g.fillAll(kBgDark);
+
+    // Indexer card (Libraries & Indexer tab)
+    if (!indexPanelBounds.isEmpty())
+    {
+        const auto card = indexPanelBounds.toFloat();
+        g.setColour(kPanelBg);
+        g.fillRoundedRectangle(card, 10.0f);
+        g.setColour(gPal.border);
+        g.drawRoundedRectangle(card.reduced(0.5f), 10.0f, 1.0f);
+    }
 
     // Header bar
     g.setColour(kPanelBg);
@@ -1856,6 +2129,8 @@ void SerumFinderAudioProcessorEditor::resized()
     layoutHeader();
     if (aboutOverlay != nullptr)
         aboutOverlay->setBounds(getLocalBounds());
+    if (speedInfoOverlay != nullptr)
+        speedInfoOverlay->setBounds(getLocalBounds());
 
     auto content = area.reduced(14, 10);
 
@@ -1917,6 +2192,7 @@ void SerumFinderAudioProcessorEditor::resized()
 
         content.removeFromTop(8);
         resultsListBox.setBounds(content);
+        indexPanelBounds = {};
 
         if (historyPanel != nullptr)
         {
@@ -1945,28 +2221,44 @@ void SerumFinderAudioProcessorEditor::resized()
         saveConfigBtn.setBounds(libsBar.removeFromRight(94).reduced(2, 0));
 
         content.removeFromTop(6);
-        librariesListBox.setBounds(content.removeFromTop(120));
-        content.removeFromTop(8);
+        // Indexer card: a two-column grid. Left column: "Indexing speed" over the Start / Pause
+        // button; right column: the speed choice over Retry failed + progress; status underneath.
+        constexpr int cardPadX = 16, cardPadY = 14, rowH = 30, rowGap = 12, statusH = 18;
+        constexpr int cardH = cardPadY + rowH + rowGap + rowH + 10 + statusH + cardPadY;
+        constexpr int colW = 172, colGap = 14;
 
-        auto actionRow = content.removeFromTop(28);
-        constexpr int startW = 185;
-        constexpr int gap1 = 6;
-        constexpr int stopW = 76;
-        constexpr int gap2 = 10;
-        constexpr int retryW = 108;
-        constexpr int totalW = startW + gap1 + stopW + gap2 + retryW;
-        auto centeredRow = actionRow.withSizeKeepingCentre(juce::jmin(actionRow.getWidth(), totalW), actionRow.getHeight());
-        startIndexBtn.setBounds(centeredRow.removeFromLeft(startW).reduced(2, 0));
-        centeredRow.removeFromLeft(gap1);
-        stopIndexBtn.setBounds(centeredRow.removeFromLeft(stopW).reduced(2, 0));
-        centeredRow.removeFromLeft(gap2);
-        retryFailedToggle.setBounds(centeredRow.removeFromLeft(retryW));
+        // The folder list is as tall as its rows (no empty block under two folders), at most 4
+        // rows; on a small window it gives up height first so the log keeps ~90 px.
+        const int rowsH = juce::jmax(2, libraries.size()) * librariesListBox.getRowHeight() + 4;
+        const int listH = juce::jlimit(64, juce::jmin(rowsH, 4 * librariesListBox.getRowHeight() + 4),
+                                       content.getHeight() - 12 - cardH - 12 - 90);
+        librariesListBox.setBounds(content.removeFromTop(listH));
+        content.removeFromTop(12);
 
-        content.removeFromTop(8);
-        indexProgressBar.setBounds(content.removeFromTop(20));
-        content.removeFromTop(6);
-        indexStatsLabel.setBounds(content.removeFromTop(20));
-        content.removeFromTop(4);
+        indexPanelBounds = content.removeFromTop(cardH);
+        auto card = indexPanelBounds.reduced(cardPadX, cardPadY);
+
+        auto row1 = card.removeFromTop(rowH);
+        speedTitleLbl.setBounds(row1.removeFromLeft(colW));
+        row1.removeFromLeft(colGap);
+        speedSelector->setBounds(row1.removeFromLeft(juce::jmin(318, row1.getWidth() - 60)));
+        row1.removeFromLeft(10);
+        speedInfoBtn->setBounds(row1.removeFromLeft(22).withSizeKeepingCentre(22, 22));
+        row1.removeFromLeft(12);
+        speedCaptionLbl.setBounds(row1);
+
+        card.removeFromTop(rowGap);
+        auto row2 = card.removeFromTop(rowH);
+        startIndexBtn.setBounds(row2.removeFromLeft(colW));
+        row2.removeFromLeft(colGap);
+        retryFailedToggle.setBounds(row2.removeFromLeft(118));
+        row2.removeFromLeft(14);
+        indexProgressBar.setBounds(row2.withSizeKeepingCentre(row2.getWidth(), 18));
+
+        card.removeFromTop(10);
+        indexStatsLabel.setBounds(card.removeFromTop(statusH));
+
+        content.removeFromTop(12);
         indexLogBox.setBounds(content);
     }
 }
@@ -1999,11 +2291,14 @@ void SerumFinderAudioProcessorEditor::switchTab(ActiveTab tab)
         &s1PluginLbl, &s1PluginEdit, &s1PluginBrowse,
         &s2PluginLbl, &s2PluginEdit, &s2PluginBrowse,
         &libsHeaderLbl, &addLibBtn, &createLibBtn, &detectPathsBtn, &saveConfigBtn, &librariesListBox,
-        &startIndexBtn, &stopIndexBtn, &retryFailedToggle,
-        &indexProgressBar, &indexStatsLabel, &indexLogBox
+        &startIndexBtn, &retryFailedToggle,
+        &indexProgressBar, &indexStatsLabel, &indexLogBox,
+        &speedTitleLbl, speedInfoBtn.get(), speedSelector.get(), &speedCaptionLbl
     };
     for (auto* c : settingsComps)
         c->setVisible(!isSearch);
+    if (isSearch)
+        showSpeedInfo(false);
 
     if (!isSearch)
     {
@@ -2331,9 +2626,7 @@ void SerumFinderAudioProcessorEditor::applyBackendStatus(const BackendStatus& st
             int s2 = static_cast<int>(obj->getProperty("serum2_count"));
             bool indexing = static_cast<bool>(obj->getProperty("indexing"));
             isIndexing = indexing;
-            startIndexBtn.setEnabled(!indexing);
-            stopIndexBtn.setEnabled(indexing);
-            retryFailedToggle.setEnabled(!indexing);
+            updateIndexButtons();
             setStatusInfo("Online  |  Indexed: " + juce::String(total)
                               + " (S1: " + juce::String(s1) + ", S2: " + juce::String(s2) + ")",
                           Tone::Success);
@@ -2358,9 +2651,7 @@ void SerumFinderAudioProcessorEditor::applyBackendStatus(const BackendStatus& st
     {
         // The backend is gone, so nothing is being indexed any more.
         isIndexing = false;
-        startIndexBtn.setEnabled(true);
-        stopIndexBtn.setEnabled(false);
-        retryFailedToggle.setEnabled(true);
+        updateIndexButtons();
         setStatusInfo("Error (" + st.reason + ")", Tone::Danger);
         statusLabel.setTooltip(st.detail);
         statusLabel.setMouseCursor(juce::MouseCursor::PointingHandCursor);
@@ -3507,6 +3798,7 @@ void SerumFinderAudioProcessorEditor::addOrUpdateLibrary(
     entry.enabled = enabled;
     libraries.add(entry);
     librariesListBox.updateContent();
+    resized();  // the folder list is as tall as its rows
     librariesListBox.repaint();
 }
 
@@ -3601,6 +3893,7 @@ void SerumFinderAudioProcessorEditor::toggleLibrarySynth(int row)
         auto& item = libraries.getReference(row);
         item.synth = (item.synth == "serum2") ? "serum1" : "serum2";
         librariesListBox.updateContent();
+        resized();  // the folder list is as tall as its rows
         librariesListBox.repaint();
     }
 }
@@ -3611,6 +3904,7 @@ void SerumFinderAudioProcessorEditor::removeLibraryAtRow(int row)
     {
         libraries.remove(row);
         librariesListBox.updateContent();
+        resized();  // the folder list is as tall as its rows
         librariesListBox.repaint();
     }
 }
@@ -3654,6 +3948,7 @@ void SerumFinderAudioProcessorEditor::loadConfigAsync()
                         }
                     }
                     safeThis->librariesListBox.updateContent();
+                    safeThis->resized();  // the folder list is as tall as its rows
                     safeThis->librariesListBox.repaint();
                 }
             }
@@ -3765,9 +4060,7 @@ void SerumFinderAudioProcessorEditor::startIndexingAsync()
     const bool retryFailed = retryFailedToggle.getToggleState();
 
     isIndexing = true;
-    startIndexBtn.setEnabled(false);
-    stopIndexBtn.setEnabled(true);
-    retryFailedToggle.setEnabled(false);
+    updateIndexButtons();
     juce::Component::SafePointer<SerumFinderAudioProcessorEditor> safeThis(this);
     juce::Thread::launch([safeThis, aliveFlag = alive, client = backend, payload, retryFailed] {
         if (!aliveFlag->load(std::memory_order_acquire))
@@ -3781,9 +4074,7 @@ void SerumFinderAudioProcessorEditor::startIndexingAsync()
             if (!ok)
             {
                 safeThis->isIndexing = false;
-                safeThis->startIndexBtn.setEnabled(true);
-                safeThis->stopIndexBtn.setEnabled(false);
-                safeThis->retryFailedToggle.setEnabled(true);
+                safeThis->updateIndexButtons();
                 safeThis->indexStatsLabel.setText("Could not start indexing: " + err, juce::dontSendNotification);
                 return;
             }
@@ -3800,6 +4091,113 @@ void SerumFinderAudioProcessorEditor::stopIndexingAsync()
         juce::String err;
         client->stopIndexing(err);
     });
+}
+
+void SerumFinderAudioProcessorEditor::setIndexSpeedAsync(const juce::String& speed)
+{
+    if (speed == indexSpeed && speedError.isEmpty() && speedRequestsInFlight == 0)
+        return;
+    const auto previous = indexSpeed;
+    indexSpeed = speed;
+    speedError.clear();
+    speedChangedAtMs = juce::Time::getMillisecondCounter();
+    ++speedRequestsInFlight;
+    const int seq = ++speedRequestSeq;
+    updateSpeedUi();
+
+    juce::Component::SafePointer<SerumFinderAudioProcessorEditor> safeThis(this);
+    juce::Thread::launch([safeThis, aliveFlag = alive, client = backend, speed, previous, seq] {
+        if (!aliveFlag->load(std::memory_order_acquire))
+            return;
+        client->ensureBackendStarted();
+        juce::String err;
+        const bool ok = client->setIndexingSpeed(speed, err);
+        juce::MessageManager::callAsync([safeThis, ok, err, previous, seq] {
+            if (safeThis == nullptr)
+                return;
+            safeThis->speedRequestsInFlight = juce::jmax(0, safeThis->speedRequestsInFlight - 1);
+            if (!ok && seq == safeThis->speedRequestSeq)
+            {
+                safeThis->indexSpeed = previous;
+                safeThis->speedError = err;
+            }
+            safeThis->updateSpeedUi();
+            if (ok && safeThis->isIndexing)
+                safeThis->pollIndexStatusAsync();
+        });
+    });
+}
+
+void SerumFinderAudioProcessorEditor::updateSpeedUi()
+{
+    if (speedSelector != nullptr)
+        speedSelector->setSelected(indexSpeed);
+
+    speedTitleLbl.setColour(juce::Label::textColourId, kTextMain);
+    if (speedError.isNotEmpty())
+    {
+        speedCaptionLbl.setColour(juce::Label::textColourId, gPal.danger);
+        speedCaptionLbl.setText(speedError, juce::dontSendNotification);
+        return;
+    }
+
+    const auto dot = juce::String::fromUTF8("  \xc2\xb7  ");
+    juce::String caption = speedShort(indexSpeed);
+    const bool justChanged = juce::Time::getMillisecondCounter() - speedChangedAtMs < 8000;
+    if (isIndexing && (speedRequestsInFlight > 0 || justChanged))
+        caption << dot << "from the next batch";
+    else if (isIndexing && indexWorkers > 0)
+        caption << dot << "now " << indexWorkers << (indexWorkers == 1 ? " worker" : " workers");
+    else
+        caption << dot << "~" << sf::indexspeed::estimatedWorkers(indexSpeed) << " workers";
+    speedCaptionLbl.setColour(juce::Label::textColourId, kTextMuted);
+    speedCaptionLbl.setText(caption, juce::dontSendNotification);
+    speedCaptionLbl.setTooltip(speedEffect(indexSpeed));
+}
+
+void SerumFinderAudioProcessorEditor::updateIndexButtons()
+{
+    if (isIndexing)
+    {
+        startIndexBtn.setButtonText(pauseRequested ? "Pausing..." : "Pause indexing");
+        startIndexBtn.getProperties().set(sf::kRole, sf::kGhost);
+        startIndexBtn.setEnabled(!pauseRequested);
+        startIndexBtn.setTooltip("Stops after the presets that are rendering now. Resume continues from there.");
+    }
+    else
+    {
+        pauseRequested = false;
+        const bool resume = indexedCount > 0 && pendingCount > 0;
+        startIndexBtn.setButtonText(resume ? "Resume indexing" : "Start indexing");
+        startIndexBtn.getProperties().set(sf::kRole, sf::kPrimary);
+        startIndexBtn.setEnabled(true);
+        startIndexBtn.setTooltip(resume ? "Continue with the " + juce::String(pendingCount) + " presets not indexed yet."
+                                        : "Render and index the presets in the folders above.");
+    }
+    retryFailedToggle.setEnabled(!isIndexing);
+    startIndexBtn.repaint();
+}
+
+void SerumFinderAudioProcessorEditor::showSpeedInfo(bool shouldShow)
+{
+    if (!shouldShow)
+    {
+        // Deferred: usually called from inside the overlay's own click / key handler
+        juce::Component::SafePointer<SerumFinderAudioProcessorEditor> safeThis(this);
+        juce::MessageManager::callAsync([safeThis] {
+            if (safeThis != nullptr)
+                safeThis->speedInfoOverlay.reset();
+        });
+        return;
+    }
+    if (speedInfoOverlay == nullptr)
+    {
+        speedInfoOverlay = std::make_unique<SpeedInfoOverlay>(*this);
+        addAndMakeVisible(*speedInfoOverlay);
+    }
+    speedInfoOverlay->setBounds(getLocalBounds());
+    speedInfoOverlay->toFront(true);
+    speedInfoOverlay->grabKeyboardFocus();
 }
 
 // "about 12 min left" from the backend's eta_seconds (void / missing: still measuring, 0: saving)
@@ -3845,11 +4243,15 @@ void SerumFinderAudioProcessorEditor::pollIndexStatusAsync()
                 int failed = static_cast<int>(obj->getProperty("failed"));
                 int pending = static_cast<int>(obj->getProperty("pending"));
                 auto cur = obj->getProperty("current_preset").toString();
+                // The speed may also be changed in Setup; a click still being saved wins
+                if (obj->hasProperty("speed") && safeThis->speedRequestsInFlight == 0)
+                    safeThis->indexSpeed = sf::indexspeed::normalize(obj->getProperty("speed").toString());
+                safeThis->indexWorkers = running ? static_cast<int>(obj->getProperty("workers")) : 0;
+                safeThis->indexedCount = indexed;
+                safeThis->pendingCount = pending;
 
                 safeThis->isIndexing = running;
-                safeThis->startIndexBtn.setEnabled(!running);
-                safeThis->stopIndexBtn.setEnabled(running);
-                safeThis->retryFailedToggle.setEnabled(!running);
+                safeThis->updateIndexButtons();
                 safeThis->indexProgressValue = total > 0
                     ? juce::jlimit(0.0, 1.0, static_cast<double>(indexed + failed) / static_cast<double>(total))
                     : 0.0;
@@ -3896,6 +4298,7 @@ void SerumFinderAudioProcessorEditor::pollIndexStatusAsync()
                     }
                 }
 
+                safeThis->updateSpeedUi();
                 if (wasIndexing && !running)
                     safeThis->updateBackendHealthAsync();
             }
