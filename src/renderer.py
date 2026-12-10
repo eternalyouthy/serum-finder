@@ -423,6 +423,30 @@ class BatchHostSession:
             dtype=np.float32,
         )
 
+    def render_query_audio(self, preset_path: Path, output_wav: Path) -> int:
+        """Render one held note of a dropped preset to a WAV used as a search query.
+
+        Same note, length and processing as the indexed audition preview (note_midi, note +
+        tail, -1 dBFS), so a preset that is in the index finds itself. Keysplit / drum patches
+        that are silent on that note fall back to other notes. Returns the MIDI note used.
+        """
+        candidates = [int(self.note_midi)] + [n for n in (48, 72, 36, 84, 24) if n != int(self.note_midi)]
+        settle_steps = (0.0, 0.2) if self._mode == "dawdreamer_serum2" else (0.0,)
+        for settle_sec in settle_steps:
+            for note in candidates:
+                # Fresh load per note, as when indexing: no voice / LFO / tail state carries over
+                self.load_preset(preset_path)
+                if settle_sec > 0.0:
+                    time.sleep(settle_sec)  # Serum 2 multisample assets load asynchronously
+                raw = self.render_note(note, self.note_duration, self.tail_duration)
+                try:
+                    proc = postprocess_audio(raw, self.sample_rate)
+                except SilentRenderError:
+                    continue
+                write_wav(output_wav, proc, self.sample_rate)
+                return note
+        raise SilentRenderError(f"{preset_path.name} renders silence on every tested note")
+
     def render_preset(
         self,
         preset_path: Path,

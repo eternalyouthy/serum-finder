@@ -6,6 +6,7 @@
 // plugin remembers the user's choice (dark by default); the installer always opens light.
 
 #include <JuceHeader.h>
+#include <cmath>
 
 namespace sf
 {
@@ -497,5 +498,107 @@ public:
             }
         }
     }
+};
+
+// ListBox whose mouse wheel glides like a browser: each notch moves the target ~100 px and the
+// view eases toward it (~200 ms), instead of JUCE's Viewport jumping ~3 rows at once.
+// The Viewport handles wheel events before the ListBox sees them, so row components must pass
+// theirs here (routeWheel) rather than up to their parent. Trackpads (smooth deltas) scroll 1:1.
+class SmoothListBox : public juce::ListBox, private juce::Timer
+{
+public:
+    using juce::ListBox::ListBox;
+
+    // Call from a row component's mouseWheelMove; false = not inside a SmoothListBox.
+    static bool routeWheel(juce::Component& from, const juce::MouseWheelDetails& wheel)
+    {
+        if (auto* list = from.findParentComponentOfClass<SmoothListBox>())
+        {
+            list->smoothWheel(wheel);
+            return true;
+        }
+        return false;
+    }
+
+    void mouseWheelMove(const juce::MouseEvent&, const juce::MouseWheelDetails& wheel) override
+    {
+        smoothWheel(wheel);
+    }
+
+    void smoothWheel(const juce::MouseWheelDetails& wheel)
+    {
+        auto* vp = getViewport();
+        const double maxY = maxScrollY();
+        if (vp == nullptr || maxY <= 0.0 || wheel.deltaY == 0.0f)
+            return;
+        if (!isTimerRunning() || vp->getViewPositionY() != lastApplied)
+        {
+            // idle, or moved by the scroll bar / keys meanwhile: start from where the view is
+            lastApplied = vp->getViewPositionY();
+            current = target = lastApplied;
+        }
+
+        if (wheel.isSmooth)
+        {
+            // Trackpad / precise wheel: already smooth, follow it directly (JUCE: 1 px = 0.5 / 256)
+            stopTimer();
+            current = target = juce::jlimit(0.0, maxY, current - wheel.deltaY * 512.0);
+            apply();
+            return;
+        }
+        target = juce::jlimit(0.0, maxY, target - wheel.deltaY * kPixelsPerWheelUnit);
+        lastTickMs = juce::Time::getMillisecondCounterHiRes();
+        if (!isTimerRunning())
+            startTimerHz(60);
+    }
+
+private:
+#if JUCE_MAC
+    static constexpr double kPixelsPerWheelUnit = 1024.0;  // one line of a notched mouse = 10 / 256
+#else
+    static constexpr double kPixelsPerWheelUnit = 427.0;   // Windows: one notch = 60 / 256 -> ~100 px
+#endif
+    static constexpr double kEaseTauSec = 0.065;  // exponential ease-out, ~95% of the way in 0.2 s
+
+    double maxScrollY()
+    {
+        auto* vp = getViewport();
+        auto* content = vp != nullptr ? vp->getViewedComponent() : nullptr;
+        return content != nullptr ? juce::jmax(0.0, static_cast<double>(content->getHeight() - vp->getViewHeight())) : 0.0;
+    }
+
+    void apply()
+    {
+        auto* vp = getViewport();
+        lastApplied = juce::roundToInt(current);
+        vp->setViewPosition(vp->getViewPositionX(), lastApplied);
+        lastApplied = vp->getViewPositionY();  // after the Viewport's own clamping
+    }
+
+    void timerCallback() override
+    {
+        auto* vp = getViewport();
+        if (vp == nullptr || vp->getViewPositionY() != lastApplied)
+        {
+            stopTimer();  // the user grabbed the scroll bar: stop fighting it
+            return;
+        }
+        const double now = juce::Time::getMillisecondCounterHiRes();
+        const double dt = juce::jlimit(0.0, 0.1, (now - lastTickMs) / 1000.0);
+        lastTickMs = now;
+        target = juce::jlimit(0.0, maxScrollY(), target);
+        current += (target - current) * (1.0 - std::exp(-dt / kEaseTauSec));
+        if (std::abs(target - current) < 0.5)
+        {
+            current = target;
+            stopTimer();
+        }
+        apply();
+    }
+
+    double current { 0.0 };
+    double target { 0.0 };
+    int lastApplied { 0 };
+    double lastTickMs { 0.0 };
 };
 } // namespace sf

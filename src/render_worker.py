@@ -142,8 +142,12 @@ def main() -> int:
     synth_kind = job["synth"]
     plugin_path = Path(job["plugin_path"])
     items = job["items"]
-    anchor_dir = Path(job["anchor_dir"])
-    anchor_dir.mkdir(parents=True, exist_ok=True)
+    # "query": render a dropped preset to one WAV for searching (server /render-preset);
+    # no anchors, fingerprints or JIT warm-up, the user is waiting for it.
+    query_mode = job.get("mode") == "query"
+    anchor_dir = Path(job["anchor_dir"]) if not query_mode else None
+    if anchor_dir is not None:
+        anchor_dir.mkdir(parents=True, exist_ok=True)
 
     try:
         session = BatchHostSession(
@@ -158,6 +162,9 @@ def main() -> int:
         )
         # Loading the plugin may install its own crash handlers; ours must win
         _exit_quietly_on_native_crash()
+        if query_mode:
+            print(json.dumps({"event": "ready"}), flush=True)
+            return _render_query_items(session, items)
         # Pre-warm librosa/numba JIT before signalling ready so item #1 does not absorb compile cost
         from src.features import fingerprint, spectrogram, to_mono_feature_sr
 
@@ -171,6 +178,7 @@ def main() -> int:
         return 1
 
     delete_stale_wav = bool(job.get("delete_stale_wav", True))
+    assert anchor_dir is not None
     for item in items:
         preset_path = Path(item["preset_path"])
         output_wav = Path(item["output_wav"])
@@ -218,6 +226,17 @@ def main() -> int:
                 flush=True,
             )
 
+    return 0
+
+
+def _render_query_items(session: BatchHostSession, items: list[dict]) -> int:
+    for item in items:
+        try:
+            note = session.render_query_audio(Path(item["preset_path"]), Path(item["output_wav"]))
+            event = {"event": "item", "id": item["id"], "status": "rendered", "note": note}
+        except Exception as exc:
+            event = {"event": "item", "id": item["id"], "status": "failed", "error": str(exc)}
+        print(json.dumps(event), flush=True)
     return 0
 
 

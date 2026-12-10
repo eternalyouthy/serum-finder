@@ -83,6 +83,10 @@ public:
                          int& outIndexedTotal,
                          juce::String& outError) const;
 
+    // Renders a Serum preset (.fxp / .SerumPreset) to a WAV in the backend (one held note, the
+    // same as the indexed previews). The plugin then searches with that WAV like any sample.
+    bool renderPreset(const juce::File& presetFile, juce::File& outWav, juce::String& outError) const;
+
     bool startIndexing(bool retryFailed, juce::String& outError) const;
     bool stopIndexing(juce::String& outError) const;
     bool getIndexStatus(juce::var& outJson) const;

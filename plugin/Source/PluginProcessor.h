@@ -34,6 +34,13 @@ public:
         bool loadedSamplePlayable { false };
         juce::String loadedSampleError;
         std::vector<float> loadedWaveformPeaks;
+        // Where the loaded query came from, for the drop zone title and the search history.
+        // Empty kind = derive it from the file (a sample, or a take in the Recordings folder).
+        juce::String queryKind;       // "file", "recording" or "preset"
+        juce::String queryTitle;      // shown instead of the file name (preset, history entry)
+        juce::String querySource;     // original path: history entries are matched by it
+        juce::String historyEntryId;  // the loaded audio is this history entry's own file
+        bool isRenderingPreset { false };
 
         juce::Array<SearchMatch> matches;
         bool isSearching { false };
@@ -53,11 +60,11 @@ public:
     static juce::String defaultQueryInfoText()
     {
         if (isCapturePlugin)
-            return "Press Record, play your track, then press Stop. Or drop any sample here.";
+            return "Press Record, play your track, then press Stop. Or drop any sample or Serum preset here.";
 #if JUCE_MAC
-        return "Drop any sample from Finder or your DAW browser.";
+        return "Drop any sample or Serum preset from Finder or your DAW browser.";
 #else
-        return "Drop any sample from Explorer or your DAW browser.";
+        return "Drop any sample or Serum preset from Explorer or your DAW browser.";
 #endif
     }
 

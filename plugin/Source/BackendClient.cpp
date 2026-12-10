@@ -884,6 +884,27 @@ bool BackendClient::getIndexStatus(juce::var& outJson) const
     return httpGetJson("/index/status", outJson, 3000);
 }
 
+bool BackendClient::renderPreset(const juce::File& presetFile, juce::File& outWav, juce::String& outError) const
+{
+    auto* obj = new juce::DynamicObject();
+    obj->setProperty("path", presetFile.getFullPathName());
+    juce::var resp;
+    // Starting Serum (cold Serum 2, multisample loading) can take a while; the server stops at 120 s.
+    const bool ok = httpPostJson("/render-preset", juce::var(obj), resp, 150000);
+    if (ok)
+    {
+        outWav = juce::File(resp["wav_path"].toString());
+        if (outWav.existsAsFile())
+            return true;
+        outError = "Rendered file is missing: " + outWav.getFullPathName();
+        return false;
+    }
+    outError = resp["detail"].toString();
+    if (outError.isEmpty())
+        outError = "Backend did not answer (is it running?)";
+    return false;
+}
+
 bool BackendClient::revealFile(const juce::String& path) const
 {
     auto* obj = new juce::DynamicObject();

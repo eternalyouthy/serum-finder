@@ -6,6 +6,7 @@
 #include "BackendClient.h"
 #include "PluginProcessor.h"
 #include "SFTheme.h"
+#include "SearchHistory.h"
 #include "SystemAudioRecorder.h"
 
 namespace sf
@@ -305,7 +306,19 @@ private:
         bool enabled { true };
     };
 
+    // Where a query comes from (drop zone title, search history). Empty kind = a plain sample.
+    struct QueryOrigin
+    {
+        juce::String kind;
+        juce::String title;
+        juce::String source;
+        juce::String historyEntryId;
+        double selStartSec { -1.0 };  // restore this fragment instead of the default first 2 s
+        double selEndSec { -1.0 };
+    };
+
     class ResultRowComponent;
+    class HistoryPanel;
     class LibrariesListModel;
     class LibraryRowComponent;
     class BrandButton;
@@ -337,7 +350,11 @@ private:
     void applyBackendStatus(const BackendStatus& st);
     void restartBackendAsync();
     void layoutHeader();
-    void loadSampleFile(const juce::File& file, bool autoSearch);
+    void loadSampleFile(const juce::File& file, bool autoSearch, const QueryOrigin& origin = {});
+    // A dropped Serum preset: the backend renders it to a WAV, which is then searched like a sample.
+    void loadPresetFile(const juce::File& presetFile);
+    void showHistory(bool shouldShow);
+    void loadHistoryEntry(const sf::history::Entry& entry);
     void clearLoadedSample();
     void togglePlayFile(const juce::File& file, const juce::String& displayLabel, double startSec = 0.0, double endSec = -1.0);
     void seekAndPlayLoadedSample(double seekSec);
@@ -457,8 +474,10 @@ private:
     juce::Label topKLabel { {}, "Top-K:" };
     juce::Slider topKSlider;
     juce::TextButton searchNowBtn { "Search" };
+    juce::TextButton historyBtn { "History" };  // right end of the filter row
+    std::unique_ptr<HistoryPanel> historyPanel;  // drop-down over the results, null while closed
     juce::Label queryInfoLabel;
-    juce::ListBox resultsListBox;
+    sf::SmoothListBox resultsListBox;  // browser-like wheel scrolling (SFTheme.h)
 
     // Settings & Indexer view controls
 #if JUCE_MAC

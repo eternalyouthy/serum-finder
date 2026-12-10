@@ -326,6 +326,10 @@ class SearchPathRequest(BaseModel):
     deep_match: bool = False
 
 
+class RenderPresetRequest(BaseModel):
+    path: str
+
+
 class IndexStartRequest(BaseModel):
     limit: int | None = None
     retry_failed: bool = False
@@ -524,6 +528,130 @@ def search_presets_by_path(req: SearchPathRequest) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except IndexBusyError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+_PRESET_QUERY_EXTS = {".fxp": "serum1", ".serumpreset": "serum2"}
+_PRESET_QUERY_TIMEOUT_SEC = 120.0  # cold Serum 2 start + multisample loading on a slow disk
+_PRESET_QUERY_KEEP = 10  # rendered query WAVs kept in PresetRenders (the plugin copies them to History)
+_preset_query_lock = threading.Lock()
+
+
+def _render_preset_query_wav(preset: Path, synth_kind: str, plugin_path: Path, out_wav: Path) -> int:
+    """Render a dropped preset to out_wav in a crash-isolated render worker. Returns the note."""
+    from src.indexer import _WORKER_THREAD_ENV, _worker_exit_reason
+    from src.renderer import _ascii_temp_dir
+
+    tmp_dir = _ascii_temp_dir()
+    # DawDreamer / soundfile get an ASCII path; the final (maybe non-ASCII) name is set by Python
+    tmp_wav = tmp_dir / f"sf_query_{os.getpid()}_{threading.get_ident()}.wav"
+    job = {
+        "mode": "query",
+        "synth": synth_kind,
+        "plugin_path": str(plugin_path),
+        "sample_rate": _config.sample_rate,
+        "note_midi": _config.note_midi,
+        "note_velocity": _config.note_velocity,
+        "note_duration": _config.note_duration,
+        "tail_duration": _config.tail_duration,
+        "disable_s2_clips": bool(_config.disable_s2_clips),
+        "items": [{"id": 0, "preset_path": str(preset), "output_wav": str(tmp_wav)}],
+    }
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".json", encoding="utf-8", delete=False, dir=tmp_dir) as tf:
+        json.dump(job, tf)
+        manifest = Path(tf.name)
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, "-X", "utf8", "-u", "-m", "src.render_worker", str(manifest)],
+            cwd=str(PROJECT_ROOT),
+            stdin=subprocess.DEVNULL,
+            env={
+                **os.environ,
+                **_WORKER_THREAD_ENV,
+                "PYTHONUTF8": "1",
+                "PYTHONIOENCODING": "utf-8",
+                # Windows: the worker exits with this server. POSIX: no stdin pipe watcher here
+                # (communicate() would close it at once); the timeout below kills a hung worker.
+                "SERUM_FINDER_PARENT_PID": str(os.getpid()),
+                "SERUM_FINDER_PARENT_PIPE": "0",
+            },
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        try:
+            out, err = proc.communicate(timeout=_PRESET_QUERY_TIMEOUT_SEC)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            raise RuntimeError(f"Serum did not finish rendering {preset.name} in {int(_PRESET_QUERY_TIMEOUT_SEC)} s")
+
+        result: dict[str, Any] | None = None
+        init_error = ""
+        for line in out.splitlines():
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if msg.get("event") == "item":
+                result = msg
+            elif msg.get("event") == "init_error":
+                init_error = str(msg.get("error") or "")
+        if init_error:
+            raise RuntimeError(f"Could not start {plugin_path.name}: {init_error}")
+        if result is None:
+            tail = " | ".join(err.strip().splitlines()[-3:])
+            print(f"[server] preset render worker exited {proc.returncode}: {tail}", file=sys.stderr, flush=True)
+            raise RuntimeError(f"Serum stopped while loading {preset.name}{_worker_exit_reason(proc.returncode)}")
+        if result.get("status") != "rendered" or not tmp_wav.is_file():
+            raise RuntimeError(str(result.get("error") or "render failed"))
+        out_wav.parent.mkdir(parents=True, exist_ok=True)
+        atomic_replace(tmp_wav, out_wav)
+        return int(result.get("note") or _config.note_midi)
+    finally:
+        manifest.unlink(missing_ok=True)
+        tmp_wav.unlink(missing_ok=True)
+
+
+@app.post("/render-preset")
+def render_preset_query(req: RenderPresetRequest) -> dict[str, Any]:
+    """Render a dropped Serum preset to a WAV the plugin then searches with, like any sample."""
+    preset = Path(req.path).expanduser()
+    synth_kind = _PRESET_QUERY_EXTS.get(preset.suffix.lower())
+    if synth_kind is None:
+        raise HTTPException(status_code=400, detail="Only Serum presets (.fxp, .SerumPreset) can be rendered.")
+    if not preset.is_file():
+        raise HTTPException(status_code=404, detail=f"Preset not found: {preset}")
+    with _state_lock:
+        cfg = _config
+    plugin_path = cfg.serum2_plugin_path if synth_kind == "serum2" else cfg.serum1_plugin_path
+    synth_label = "Serum 2" if synth_kind == "serum2" else "Serum 1"
+    if plugin_path is None or not Path(plugin_path).exists():
+        raise HTTPException(
+            status_code=400,
+            detail=f"{synth_label} plugin path is not set: choose it in Libraries & Indexer.",
+        )
+
+    out_dir = _app_data_dir() / "PresetRenders"
+    stem = "".join(ch if ch not in '<>:"/\\|?*' and ord(ch) >= 32 else "_" for ch in preset.stem).strip(" .")
+    out_wav = out_dir / f"{stem or 'Preset'}.wav"
+    with _preset_query_lock:  # one Serum instance at a time; a second drop waits for the first
+        try:
+            note = _render_preset_query_wav(preset, synth_kind, Path(plugin_path), out_wav)
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        try:
+            old = sorted(out_dir.glob("*.wav"), key=lambda p: p.stat().st_mtime, reverse=True)
+            for stale in old[_PRESET_QUERY_KEEP:]:
+                stale.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return {"wav_path": str(out_wav), "preset_name": preset.stem, "synth": synth_kind, "note": note}
 
 
 @app.post("/search")

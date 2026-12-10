@@ -43,6 +43,13 @@ bool isSupportedAudioFile(const juce::File& f)
     return ext == ".wav" || ext == ".mp3" || ext == ".flac" || ext == ".aif" || ext == ".aiff" || ext == ".ogg";
 }
 
+// Serum 1 (.fxp) and Serum 2 (.SerumPreset) presets: rendered by the backend, then searched by sound.
+bool isSupportedPresetFile(const juce::File& f)
+{
+    auto ext = f.getFileExtension().toLowerCase();
+    return (ext == ".fxp" || ext == ".serumpreset") && !f.getFileName().startsWith("._");
+}
+
 juce::String formatTimeSec(double sec, bool useMinutes)
 {
     const double clamped = juce::jmax(0.0, sec);
@@ -65,6 +72,250 @@ juce::String formatTimeRange(double startSec, double endSec, double totalSec)
            + " (" + juce::String(len, 2) + "s)";
 }
 } // namespace
+
+// Drop-down list of the last searches, right-aligned under the History button and opening to the
+// left over the results. It covers the whole editor while open: a click outside the panel or
+// Escape closes it. Clicking an entry loads its saved audio and searches again.
+class SerumFinderAudioProcessorEditor::HistoryPanel : public juce::Component,
+                                                      private juce::ListBoxModel
+{
+public:
+    explicit HistoryPanel(SerumFinderAudioProcessorEditor& ownerRef) : owner(ownerRef)
+    {
+        list.setModel(this);
+        list.setRowHeight(kRowHeight);
+        addAndMakeVisible(list);
+        clearBtn.getProperties().set(sf::kRole, sf::kGhost);
+        clearBtn.onClick = [this] {
+            sf::history::clear();
+            refresh();
+        };
+        addAndMakeVisible(clearBtn);
+        setWantsKeyboardFocus(true);
+        refresh();
+    }
+
+    ~HistoryPanel() override { list.setModel(nullptr); }
+
+    void refresh()
+    {
+        entries = sf::history::load();
+        clearBtn.setEnabled(!entries.isEmpty());
+        list.updateContent();
+        list.repaint();
+        resized();
+        repaint();
+    }
+
+    void setAnchor(juce::Rectangle<int> buttonBounds)
+    {
+        anchor = buttonBounds;
+        resized();
+    }
+
+    void resized() override
+    {
+        const int w = juce::jmin(540, getWidth() - 28);
+        const int top = anchor.getBottom() + 6;
+        const int wanted = kHeaderH + juce::jmax(2, entries.size()) * kRowHeight + kFooterH + 16;
+        const int maxH = juce::jmax(160, getHeight() - top - 12);
+        panel = juce::Rectangle<int>(anchor.getRight() - w, top, w, juce::jmin(wanted, maxH));
+        auto inner = panel.reduced(8);
+        inner.removeFromTop(kHeaderH);
+        auto footer = inner.removeFromBottom(kFooterH);
+        clearBtn.setBounds(footer.removeFromRight(116).reduced(0, 5));
+        footerText = footer;
+        list.setBounds(inner);
+    }
+
+    void paint(juce::Graphics& g) override
+    {
+        juce::DropShadow(juce::Colours::black.withAlpha(gPal.dark ? 0.55f : 0.22f), 18, { 0, 6 })
+            .drawForRectangle(g, panel);
+        g.setColour(kPanelBg);
+        g.fillRoundedRectangle(panel.toFloat(), 8.0f);
+        g.setColour(gPal.border);
+        g.drawRoundedRectangle(panel.toFloat().reduced(0.5f), 8.0f, 1.0f);
+
+        auto head = panel.reduced(14, 8).removeFromTop(kHeaderH - 6);
+        g.setColour(kTextMain);
+        g.setFont(juce::Font(juce::FontOptions(14.0f, juce::Font::bold)));
+        g.drawText("Search history", head, juce::Justification::centredLeft);
+        g.setColour(kTextMuted);
+        g.setFont(juce::Font(juce::FontOptions(11.5f)));
+        g.drawText(juce::String(entries.size()) + " / " + juce::String(sf::history::kMaxEntries), head,
+                   juce::Justification::centredRight);
+
+        g.setFont(juce::Font(juce::FontOptions(11.5f)));
+        g.drawText(entries.isEmpty() ? "" : "Click a search to run it again", footerText.withTrimmedLeft(6),
+                   juce::Justification::centredLeft, true);
+
+        if (entries.isEmpty())
+        {
+            g.setColour(kTextMuted);
+            g.setFont(juce::Font(juce::FontOptions(13.0f)));
+            g.drawFittedText("No searches yet.\nSamples, recordings and dropped presets you search with show up here.",
+                             list.getBounds().reduced(16, 0), juce::Justification::centred, 3);
+        }
+    }
+
+    void mouseDown(const juce::MouseEvent& e) override
+    {
+        if (!panel.contains(e.getPosition()))
+            closeAsync();
+    }
+
+    bool keyPressed(const juce::KeyPress& key) override
+    {
+        if (key == juce::KeyPress::escapeKey)
+        {
+            closeAsync();
+            return true;
+        }
+        return false;
+    }
+
+private:
+    static constexpr int kRowHeight = 46;
+    static constexpr int kHeaderH = 34;
+    static constexpr int kFooterH = 36;
+    static constexpr int kDeleteW = 30;
+
+    // One entry. Its own component (not paintListBoxItem) so the wheel goes to the smooth
+    // scroller instead of the Viewport, and hover / clicks are handled right here.
+    class Row : public juce::Component
+    {
+    public:
+        explicit Row(HistoryPanel& p) : panel(p) {}
+        void setRow(int r)
+        {
+            row = r;
+            repaint();
+        }
+        void paint(juce::Graphics& g) override { panel.paintRow(g, row, getWidth(), getHeight(), hovered); }
+        void mouseEnter(const juce::MouseEvent&) override { hovered = true; repaint(); }
+        void mouseExit(const juce::MouseEvent&) override { hovered = false; repaint(); }
+        void mouseUp(const juce::MouseEvent& e) override
+        {
+            if (e.mouseWasClicked())
+                panel.rowClicked(row, e.x >= getWidth() - kDeleteW - 4);
+        }
+        void mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel) override
+        {
+            if (!sf::SmoothListBox::routeWheel(*this, wheel))
+                juce::Component::mouseWheelMove(e, wheel);
+        }
+
+    private:
+        HistoryPanel& panel;
+        int row { -1 };
+        bool hovered { false };
+    };
+
+    int getNumRows() override { return entries.size(); }
+    void paintListBoxItem(int, juce::Graphics&, int, int, bool) override {}
+
+    juce::Component* refreshComponentForRow(int row, bool, juce::Component* existing) override
+    {
+        auto* r = dynamic_cast<Row*>(existing);
+        if (r == nullptr)
+        {
+            delete existing;
+            r = new Row(*this);
+        }
+        r->setRow(row);
+        return r;
+    }
+
+    void paintRow(juce::Graphics& g, int row, int width, int height, bool selected)
+    {
+        if (!juce::isPositiveAndBelow(row, entries.size()))
+            return;
+        const auto& e = entries.getReference(row);
+        auto b = juce::Rectangle<int>(0, 0, width, height).reduced(2, 2);
+        g.setColour(selected ? kRowSelected : kRowBg);
+        g.fillRoundedRectangle(b.toFloat(), 5.0f);
+
+        juce::Colour kindCol = gPal.accent;
+        juce::String kindText = "FILE";
+        if (e.kind == "recording")
+            kindCol = gPal.danger, kindText = "REC";
+        else if (e.kind == "preset")
+            kindCol = gPal.success, kindText = "PRESET";
+        auto badge = b.removeFromLeft(64).reduced(7, 11);
+        g.setColour(kindCol.withAlpha(0.18f));
+        g.fillRoundedRectangle(badge.toFloat(), 4.0f);
+        g.setColour(kindCol);
+        g.setFont(juce::Font(juce::FontOptions(10.5f, juce::Font::bold)));
+        g.drawText(kindText, badge, juce::Justification::centred);
+
+        // Remove button (x), drawn brighter on the hovered row
+        auto del = b.removeFromRight(kDeleteW).withSizeKeepingCentre(10, 10).toFloat();
+        g.setColour(selected ? kTextMain : gPal.faint);
+        g.drawLine(del.getX(), del.getY(), del.getRight(), del.getBottom(), 1.6f);
+        g.drawLine(del.getRight(), del.getY(), del.getX(), del.getBottom(), 1.6f);
+
+        auto text = b.reduced(4, 4);
+        auto titleRow = text.removeFromTop(19);
+        g.setColour(kTextMuted);
+        g.setFont(juce::Font(juce::FontOptions(11.5f)));
+        g.drawText(sf::history::formatWhen(e.timeMs), titleRow.removeFromRight(104), juce::Justification::centredRight);
+        g.setColour(kTextMain);
+        g.setFont(juce::Font(juce::FontOptions(13.5f, juce::Font::bold)));
+        g.drawText(e.title, titleRow, juce::Justification::centredLeft, true);
+
+        juce::String sub = juce::String(e.startSec, 2) + " - " + juce::String(e.endSec, 2) + "s";
+        if (e.topName.isNotEmpty())
+            sub += "  |  #1 " + e.topName + " (" + juce::String(e.topScore, 1) + "%)";
+        g.setColour(kTextMuted);
+        g.setFont(juce::Font(juce::FontOptions(11.5f)));
+        g.drawText(sub, text, juce::Justification::centredLeft, true);
+    }
+
+    void rowClicked(int row, bool onDelete)
+    {
+        if (!juce::isPositiveAndBelow(row, entries.size()))
+            return;
+        const auto entry = entries[row];
+        if (onDelete)
+        {
+            // Deferred: refresh() can delete the Row component this click came from
+            juce::Component::SafePointer<HistoryPanel> safeThis(this);
+            juce::MessageManager::callAsync([safeThis, id = entry.id] {
+                sf::history::remove(id);
+                if (safeThis != nullptr)
+                    safeThis->refresh();
+            });
+            return;
+        }
+        // Closing deletes this panel: never inside its own ListBox mouse callback
+        juce::Component::SafePointer<SerumFinderAudioProcessorEditor> safeOwner(&owner);
+        juce::MessageManager::callAsync([safeOwner, entry] {
+            if (safeOwner != nullptr)
+            {
+                safeOwner->showHistory(false);
+                safeOwner->loadHistoryEntry(entry);
+            }
+        });
+    }
+
+    void closeAsync()
+    {
+        juce::Component::SafePointer<SerumFinderAudioProcessorEditor> safeOwner(&owner);
+        juce::MessageManager::callAsync([safeOwner] {
+            if (safeOwner != nullptr)
+                safeOwner->showHistory(false);
+        });
+    }
+
+    SerumFinderAudioProcessorEditor& owner;
+    juce::Array<sf::history::Entry> entries;
+    sf::SmoothListBox list;
+    juce::TextButton clearBtn { "Clear history" };
+    juce::Rectangle<int> anchor;
+    juce::Rectangle<int> panel;
+    juce::Rectangle<int> footerText;
+};
 
 class SerumFinderAudioProcessorEditor::ResultRowComponent : public juce::Component,
                                                             public juce::SettableTooltipClient
@@ -226,6 +477,14 @@ public:
     {
         if (e.getDistanceFromDragStart() > 6)
             owner.dragMatchAtRow(rowIndex);
+    }
+
+    // Smooth scrolling: hand the wheel to the list, not to its Viewport (which jumps rows).
+    // The buttons in the row pass their wheel events up to here.
+    void mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel) override
+    {
+        if (!sf::SmoothListBox::routeWheel(*this, wheel))
+            juce::Component::mouseWheelMove(e, wheel);
     }
 
 private:
@@ -1069,13 +1328,17 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     // Search Controls
     browseAudioBtn.onClick = [this] {
         fileChooser = std::make_unique<juce::FileChooser>(
-            "Select Reference Audio Sample",
+            "Select a Sample or a Serum Preset",
             juce::File::getSpecialLocation(juce::File::userDocumentsDirectory),
-            "*.wav;*.mp3;*.flac;*.aif;*.aiff;*.ogg");
+            "*.wav;*.mp3;*.flac;*.aif;*.aiff;*.ogg;*.fxp;*.SerumPreset");
         fileChooser->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
                                  [this](const juce::FileChooser& fc) {
                                      auto f = fc.getResult();
-                                     if (f.existsAsFile())
+                                     if (!f.existsAsFile())
+                                         return;
+                                     if (isSupportedPresetFile(f))
+                                         loadPresetFile(f);
+                                     else
                                          loadSampleFile(f, true);
                                  });
     };
@@ -1190,6 +1453,11 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     };
     addAndMakeVisible(searchNowBtn);
 
+    historyBtn.setTooltip("Your last " + juce::String(sf::history::kMaxEntries)
+                          + " searches (samples, recordings, presets). Click one to search with it again.");
+    historyBtn.onClick = [this] { showHistory(historyPanel == nullptr); };
+    addAndMakeVisible(historyBtn);
+
     queryInfoLabel.setText(uiState->queryInfoText, juce::dontSendNotification);
     queryInfoLabel.setColour(juce::Label::textColourId, colourForTone(uiState->queryInfoTone));
     addAndMakeVisible(queryInfoLabel);
@@ -1281,6 +1549,7 @@ SerumFinderAudioProcessorEditor::~SerumFinderAudioProcessorEditor()
 {
     alive->store(false, std::memory_order_release);
     stopTimer();
+    historyPanel.reset();
     liveEditors().removeAllInstancesOf(this);
     resultsListBox.setModel(nullptr);
     librariesListBox.setModel(nullptr);
@@ -1299,6 +1568,7 @@ void SerumFinderAudioProcessorEditor::showAbout(bool shouldShow)
         });
         return;
     }
+    showHistory(false);
     if (aboutOverlay == nullptr)
     {
         juce::Component::SafePointer<SerumFinderAudioProcessorEditor> safeThis(this);
@@ -1495,8 +1765,10 @@ void SerumFinderAudioProcessorEditor::paint(juce::Graphics& g)
                                                                      sampleDur))
                               : "  |  Drop another file to replace";
             }
+            const juce::String shownName = uiState->queryTitle.isNotEmpty() ? uiState->queryTitle : sampleFile.getFileName();
+            const juce::String loadedPrefix = uiState->queryKind == "preset" ? "Preset: " : "Loaded: ";
             juce::String headerLine = sampleValid
-                                          ? ("Loaded: " + sampleFile.getFileName() + durText + selInfo)
+                                          ? (loadedPrefix + shownName + durText + selInfo)
                                           : (sampleErr.isNotEmpty()
                                                  ? sampleErr
                                                  : ("Unreadable audio: " + sampleFile.getFileName()));
@@ -1507,8 +1779,8 @@ void SerumFinderAudioProcessorEditor::paint(juce::Graphics& g)
             g.setColour(kTextMain);
             g.setFont(juce::Font(juce::FontOptions(14.5f, juce::Font::bold)));
             g.drawText(SerumFinderAudioProcessor::isCapturePlugin
-                           ? "Press Record and play your track - or drop a sample here"
-                           : "Drop Audio Sample Here (.wav / .mp3 / .flac)",
+                           ? "Press Record and play your track - or drop a sample or Serum preset here"
+                           : "Drop an Audio Sample or a Serum Preset Here (.wav / .mp3 / .fxp / .SerumPreset)",
                        topInfo.withTrimmedBottom(34.0f).toNearestInt(), juce::Justification::centred);
         }
     }
@@ -1614,10 +1886,18 @@ void SerumFinderAudioProcessorEditor::resized()
         topKSlider.setBounds(filterRow.removeFromLeft(112));
         filterRow.removeFromLeft(8);
         searchNowBtn.setBounds(filterRow.removeFromLeft(84));
+        // Pinned to the right edge like All Synths on the left; the status text takes what is between
+        historyBtn.setBounds(filterRow.removeFromRight(96));
         queryInfoLabel.setBounds(filterRow.reduced(8, 0));
 
         content.removeFromTop(8);
         resultsListBox.setBounds(content);
+
+        if (historyPanel != nullptr)
+        {
+            historyPanel->setBounds(getLocalBounds());
+            historyPanel->setAnchor(historyBtn.getBounds());
+        }
     }
     else
     {
@@ -1673,10 +1953,13 @@ void SerumFinderAudioProcessorEditor::switchTab(ActiveTab tab)
 
     juce::Component* searchComps[] = {
         &browseAudioBtn, &clearInputBtn, &volumeLabel, &volumeSlider,
-        &synthFilterBox, &excludeArpsToggle, &topKLabel, &topKSlider, &searchNowBtn, &queryInfoLabel, &resultsListBox
+        &synthFilterBox, &excludeArpsToggle, &topKLabel, &topKSlider, &searchNowBtn, &historyBtn, &queryInfoLabel,
+        &resultsListBox
     };
     for (auto* c : searchComps)
         c->setVisible(isSearch);
+    if (!isSearch)
+        showHistory(false);
     recordBtn.setVisible(isSearch && hasRecordButton());
     pauseRecordBtn.setVisible(isSearch && liveRecording);
     recordSourceBtn.setVisible(isSearch && canRecordSystemAudio());
@@ -1712,7 +1995,7 @@ void SerumFinderAudioProcessorEditor::switchTab(ActiveTab tab)
 bool SerumFinderAudioProcessorEditor::isInterestedInFileDrag(const juce::StringArray& files)
 {
     for (const auto& path : files)
-        if (isSupportedAudioFile(juce::File(path)))
+        if (isSupportedAudioFile(juce::File(path)) || isSupportedPresetFile(juce::File(path)))
             return true;
     return false;
 }
@@ -1739,7 +2022,13 @@ void SerumFinderAudioProcessorEditor::filesDropped(const juce::StringArray& file
         if (isSupportedAudioFile(f))
         {
             switchTab(ActiveTab::Search);
+            showHistory(false);
             loadSampleFile(f, true);
+            break;
+        }
+        if (isSupportedPresetFile(f))
+        {
+            loadPresetFile(f);
             break;
         }
     }
@@ -2147,6 +2436,10 @@ void SerumFinderAudioProcessorEditor::clearLoadedSample()
     uiState->isSearching = false;
     selectionSearchDueMs = 0;
     uiState->loadedSampleFile = juce::File();
+    uiState->queryKind.clear();
+    uiState->queryTitle.clear();
+    uiState->querySource.clear();
+    uiState->historyEntryId.clear();
     uiState->loadedSampleDurationSec = 0.0;
     uiState->selectionStartSec = 0.0;
     uiState->selectionEndSec = 0.0;
@@ -2245,7 +2538,7 @@ void SerumFinderAudioProcessorEditor::analyzeLoadedSampleFile(const juce::File& 
     }
 }
 
-void SerumFinderAudioProcessorEditor::loadSampleFile(const juce::File& file, bool autoSearch)
+void SerumFinderAudioProcessorEditor::loadSampleFile(const juce::File& file, bool autoSearch, const QueryOrigin& origin)
 {
     if (!file.existsAsFile())
         return;
@@ -2258,6 +2551,26 @@ void SerumFinderAudioProcessorEditor::loadSampleFile(const juce::File& file, boo
     audioProcessor.stopPreview(true);
     uiState->currentlyPlayingPath.clear();
     analyzeLoadedSampleFile(file, true);
+
+    const auto recordingsDir = BackendClient::getAppDataDir().getChildFile("Recordings");
+    uiState->queryKind = origin.kind.isNotEmpty() ? origin.kind
+                                                  : (file.isAChildOf(recordingsDir) ? "recording" : "file");
+    uiState->queryTitle = origin.title.isNotEmpty() ? origin.title : file.getFileName();
+    uiState->querySource = origin.source.isNotEmpty() ? origin.source : file.getFullPathName();
+    uiState->historyEntryId = origin.historyEntryId;
+
+    // History entry: restore the fragment that was searched last time
+    const double dur = uiState->loadedSampleDurationSec;
+    if (dur > 0.0 && origin.selEndSec > origin.selStartSec)
+    {
+        const double s = juce::jlimit(0.0, dur, origin.selStartSec);
+        const double e = juce::jlimit(s, juce::jmin(dur, s + kMaxSelectionSec), origin.selEndSec);
+        if (e - s >= juce::jmin(dur, kMinSelectionSec) - 1e-6)
+        {
+            uiState->selectionStartSec = s;
+            uiState->selectionEndSec = e;
+        }
+    }
 
     if (!uiState->loadedSampleValid)
     {
@@ -2313,20 +2626,39 @@ void SerumFinderAudioProcessorEditor::runSearchForFile(const juce::File& file)
     uiState->topK = topK;
     uiState->isSearching = true;
     const juce::uint64 gen = ++uiState->searchGeneration;
-    setQueryInfo("Analyzing timbre & searching: " + file.getFileName() + rangeLabel + "...",
+    const juce::String shownName = uiState->queryTitle.isNotEmpty() ? uiState->queryTitle : file.getFileName();
+    setQueryInfo("Analyzing timbre & searching: " + shownName + rangeLabel + "...",
                  SerumFinderAudioProcessor::UiState::InfoTone::Muted);
     syncSearchControlsFromState();
 
+    // What the search history keeps of this query (stored after a search with results)
+    sf::history::Query hq;
+    hq.audio = file;
+    hq.durationSec = sampleDur;
+    hq.startSec = endSec > startSec ? startSec : 0.0;
+    hq.endSec = endSec > startSec ? endSec : sampleDur;
+    hq.kind = uiState->queryKind.isNotEmpty() ? uiState->queryKind : juce::String("file");
+    hq.title = shownName;
+    hq.source = uiState->querySource.isNotEmpty() ? uiState->querySource : file.getFullPathName();
+    hq.entryId = uiState->historyEntryId;
+
     juce::Component::SafePointer<SerumFinderAudioProcessorEditor> safeThis(this);
-    juce::Thread::launch([safeThis, state = uiState, client = backend, file, topK, synthFilter, excludeArps, startSec, endSec, rangeLabel, gen] {
+    juce::Thread::launch([safeThis, state = uiState, client = backend, file, topK, synthFilter, excludeArps, startSec, endSec, rangeLabel, gen, shownName, hq]() mutable {
         // Keep running even if the DAW closes/hides the editor while the user opens Serum.
         client->ensureBackendStarted();
         juce::Array<SearchMatch> results;
         int indexedTotal = 0;
         juce::String err;
         bool ok = client->searchAudioFile(file, topK, synthFilter, excludeArps, startSec, endSec, results, indexedTotal, err);
+        if (ok && !results.isEmpty())
+        {
+            hq.topName = results.getReference(0).presetName;
+            hq.topSynth = results.getReference(0).synth;
+            hq.topScore = results.getReference(0).scorePct;
+            sf::history::record(hq);  // copies the query audio: off the message thread
+        }
 
-        juce::MessageManager::callAsync([safeThis, state, ok, results, indexedTotal, err, file, rangeLabel, gen] {
+        juce::MessageManager::callAsync([safeThis, state, ok, results, indexedTotal, err, file, rangeLabel, gen, shownName] {
             if (state->searchGeneration != gen)
                 return;
             state->isSearching = false;
@@ -2345,13 +2677,99 @@ void SerumFinderAudioProcessorEditor::runSearchForFile(const juce::File& file)
                                            + "). Index libraries in the second tab first.";
                 else
                     state->queryInfoText = "Top " + juce::String(results.size())
-                                           + " timbre matches for " + file.getFileName() + rangeLabel
+                                           + " timbre matches for " + shownName + rangeLabel
                                            + " (drag :: Drag into Serum)";
             }
             if (safeThis != nullptr)
+            {
                 safeThis->syncSearchControlsFromState();
+                if (safeThis->historyPanel != nullptr)
+                    safeThis->historyPanel->refresh();
+            }
         });
     });
+}
+
+void SerumFinderAudioProcessorEditor::loadPresetFile(const juce::File& presetFile)
+{
+    using Tone = SerumFinderAudioProcessor::UiState::InfoTone;
+    switchTab(ActiveTab::Search);
+    showHistory(false);
+    if (uiState->isRenderingPreset)
+    {
+        setQueryInfo("Still rendering the previous preset, drop this one again in a moment.", Tone::Warning);
+        return;
+    }
+
+    const bool isS2 = presetFile.getFileExtension().equalsIgnoreCase(".SerumPreset");
+    const auto name = presetFile.getFileNameWithoutExtension();
+    uiState->isRenderingPreset = true;
+    setQueryInfo("Rendering " + name + " in " + (isS2 ? "Serum 2" : "Serum 1") + "...", Tone::Muted);
+
+    juce::Component::SafePointer<SerumFinderAudioProcessorEditor> safeThis(this);
+    juce::Thread::launch([safeThis, state = uiState, client = backend, presetFile, name] {
+        client->ensureBackendStarted();
+        juce::File wav;
+        juce::String err;
+        const bool ok = client->renderPreset(presetFile, wav, err);
+        juce::MessageManager::callAsync([safeThis, state, ok, wav, err, presetFile, name] {
+            state->isRenderingPreset = false;
+            if (!ok)
+            {
+                state->queryInfoText = "Could not render " + name + ": " + err;
+                state->queryInfoTone = Tone::Danger;
+                if (safeThis != nullptr)
+                    safeThis->syncSearchControlsFromState();
+                return;
+            }
+            if (safeThis == nullptr)
+                return;  // editor closed meanwhile; dropping the preset again is instant-ish
+            QueryOrigin origin;
+            origin.kind = "preset";
+            origin.title = name;
+            origin.source = presetFile.getFullPathName();
+            safeThis->loadSampleFile(wav, true, origin);
+        });
+    });
+}
+
+void SerumFinderAudioProcessorEditor::showHistory(bool shouldShow)
+{
+    if (shouldShow == (historyPanel != nullptr))
+        return;
+    if (shouldShow)
+    {
+        historyPanel = std::make_unique<HistoryPanel>(*this);
+        addAndMakeVisible(*historyPanel);
+        historyPanel->setBounds(getLocalBounds());
+        historyPanel->setAnchor(historyBtn.getBounds());
+        historyPanel->grabKeyboardFocus();
+    }
+    else
+    {
+        historyPanel.reset();
+    }
+    historyBtn.setToggleState(shouldShow, juce::dontSendNotification);
+}
+
+void SerumFinderAudioProcessorEditor::loadHistoryEntry(const sf::history::Entry& entry)
+{
+    const auto audio = entry.audioFile();
+    if (!audio.existsAsFile())
+    {
+        setQueryInfo("This search's audio is gone from the History folder.",
+                     SerumFinderAudioProcessor::UiState::InfoTone::Warning);
+        return;
+    }
+    switchTab(ActiveTab::Search);
+    QueryOrigin origin;
+    origin.kind = entry.kind;
+    origin.title = entry.title;
+    origin.source = entry.source;
+    origin.historyEntryId = entry.id;
+    origin.selStartSec = entry.startSec;
+    origin.selEndSec = entry.endSec;
+    loadSampleFile(audio, true, origin);
 }
 
 namespace

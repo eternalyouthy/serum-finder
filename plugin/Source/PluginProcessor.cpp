@@ -439,6 +439,10 @@ void SerumFinderAudioProcessor::getStateInformation(juce::MemoryBlock& destData)
         root->setProperty("excludeArps", uiState->excludeArps);
         root->setProperty("topK", uiState->topK);
         root->setProperty("loadedSamplePath", uiState->loadedSampleFile.getFullPathName());
+        root->setProperty("queryKind", uiState->queryKind);
+        root->setProperty("queryTitle", uiState->queryTitle);
+        root->setProperty("querySource", uiState->querySource);
+        root->setProperty("historyEntryId", uiState->historyEntryId);
         root->setProperty("selectionStartSec", uiState->selectionStartSec);
         root->setProperty("selectionEndSec", uiState->selectionEndSec);
         root->setProperty("queryInfoText", uiState->queryInfoText);
@@ -517,6 +521,10 @@ void SerumFinderAudioProcessor::setStateInformation(const void* data, int sizeIn
     uiState->loadedSamplePlayable = false;
     uiState->loadedSampleValid = false;
     uiState->loadedSampleFile = juce::File();
+    uiState->queryKind.clear();
+    uiState->queryTitle.clear();
+    uiState->querySource.clear();
+    uiState->historyEntryId.clear();
 
     const auto samplePath = root->getProperty("loadedSamplePath").toString();
     if (samplePath.isNotEmpty())
@@ -526,6 +534,10 @@ void SerumFinderAudioProcessor::setStateInformation(const void* data, int sizeIn
         {
             uiState->loadedSampleFile = f;
             uiState->loadedSampleValid = f.getSize() > 0;
+            uiState->queryKind = root->getProperty("queryKind").toString();
+            uiState->queryTitle = root->getProperty("queryTitle").toString();
+            uiState->querySource = root->getProperty("querySource").toString();
+            uiState->historyEntryId = root->getProperty("historyEntryId").toString();
         }
     }
 
