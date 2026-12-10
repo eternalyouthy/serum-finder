@@ -3,6 +3,9 @@
 #include "SFAbout.h"
 #include <cmath>
 
+// Set by StandaloneHooks.cpp in the desktop app; stays null inside a DAW (PlaybackDevice.h).
+juce::AudioDeviceManager* (*sf::standaloneDeviceManagerHook)() = nullptr;
+
 namespace
 {
 // Active palette, shared by every row component in this file. Switched by the header toggle
@@ -1404,6 +1407,22 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     addChildComponent(pauseRecordBtn);  // shown only while recording
     addChildComponent(recordSourceBtn);  // desktop app only, shown by switchTab()
 
+    if (audioProcessor.wrapperType == juce::AudioProcessor::wrapperType_Standalone)
+        if (auto* dm = sf::standaloneDeviceManager())
+        {
+            playbackFollower = std::make_unique<sf::PlaybackDeviceFollower>(*dm);
+            juce::Component::SafePointer<SerumFinderAudioProcessorEditor> safePlayback(this);
+            playbackFollower->onDeviceChanged = [safePlayback] {
+                if (safePlayback != nullptr)
+                    safePlayback->updatePlaybackDeviceButton();
+            };
+            playbackDeviceBtn.setTooltip("Where previews play. System default follows Windows / macOS when you "
+                                         "switch headphones or speakers; or pick a device. Remembered for next time.");
+            playbackDeviceBtn.onClick = [this] { showPlaybackDeviceMenu(); };
+            addChildComponent(playbackDeviceBtn);  // shown by switchTab()
+            updatePlaybackDeviceButton();
+        }
+
     volumeLabel.setColour(juce::Label::textColourId, kTextMuted);
     addAndMakeVisible(volumeLabel);
 
@@ -1514,7 +1533,7 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     indexLogBox.setScrollbarsShown(true);
     addChildComponent(indexLogBox);
 
-    for (auto* b : { &browseAudioBtn, &clearInputBtn, static_cast<juce::TextButton*>(&recordBtn), static_cast<juce::TextButton*>(&pauseRecordBtn), static_cast<juce::TextButton*>(&recordSourceBtn), &addLibBtn, &createLibBtn, &detectPathsBtn, &saveConfigBtn })
+    for (auto* b : { &browseAudioBtn, &clearInputBtn, static_cast<juce::TextButton*>(&recordBtn), static_cast<juce::TextButton*>(&pauseRecordBtn), static_cast<juce::TextButton*>(&recordSourceBtn), &playbackDeviceBtn, &addLibBtn, &createLibBtn, &detectPathsBtn, &saveConfigBtn })
         b->getProperties().set(sf::kRole, sf::kGhost);
     startIndexBtn.getProperties().set(sf::kRole, sf::kPrimary);
     stopIndexBtn.getProperties().set(sf::kRole, sf::kDanger);
@@ -1549,6 +1568,7 @@ SerumFinderAudioProcessorEditor::~SerumFinderAudioProcessorEditor()
 {
     alive->store(false, std::memory_order_release);
     stopTimer();
+    playbackFollower.reset();
     historyPanel.reset();
     liveEditors().removeAllInstancesOf(this);
     resultsListBox.setModel(nullptr);
@@ -1875,6 +1895,11 @@ void SerumFinderAudioProcessorEditor::resized()
         clearInputBtn.setBounds(dropButtons.removeFromLeft(66).reduced(2, 0));
         volumeSlider.setBounds(dropButtons.removeFromRight(165).reduced(2, 0));
         volumeLabel.setBounds(dropButtons.removeFromRight(32));
+        if (playbackFollower != nullptr)
+        {
+            dropButtons.removeFromRight(6);
+            playbackDeviceBtn.setBounds(dropButtons.removeFromRight(juce::jmin(220, dropButtons.getWidth() - 8)).reduced(2, 0));
+        }
 
         content.removeFromTop(8);
         auto filterRow = content.removeFromTop(28);
@@ -1963,6 +1988,7 @@ void SerumFinderAudioProcessorEditor::switchTab(ActiveTab tab)
     recordBtn.setVisible(isSearch && hasRecordButton());
     pauseRecordBtn.setVisible(isSearch && liveRecording);
     recordSourceBtn.setVisible(isSearch && canRecordSystemAudio());
+    playbackDeviceBtn.setVisible(isSearch && playbackFollower != nullptr);
     inputPlayPauseBtn.setVisible(isSearch && !liveRecording && uiState->loadedSampleFile.existsAsFile());
     if (waveformSelector != nullptr)
         waveformSelector->setVisible(isSearch && !liveRecording && uiState->loadedSampleFile.existsAsFile()
@@ -2841,6 +2867,7 @@ void SerumFinderAudioProcessorEditor::showRecordSourceMenu()
     }
 
     juce::PopupMenu menu;
+    menu.setLookAndFeel(&getLookAndFeel());  // follow the light / dark theme
     menu.addSectionHeader("Record what plays through:");
     menu.addItem(1, "System output (recommended)" + (defaultName.isNotEmpty() ? (" - " + defaultName) : juce::String()),
                  true, !savedFound);
@@ -2883,6 +2910,57 @@ void SerumFinderAudioProcessorEditor::showRecordSourceMenu()
                            safeThis->setQueryInfo("Record now captures " + name + ". Press Record to start.",
                                                   SerumFinderAudioProcessor::UiState::InfoTone::Muted);
                        });
+}
+
+void SerumFinderAudioProcessorEditor::updatePlaybackDeviceButton()
+{
+    if (playbackFollower == nullptr)
+        return;
+    const auto current = playbackFollower->currentName();
+    auto label = playbackFollower->followsSystemDefault() ? juce::String("System default")
+                                                           : (current.isNotEmpty() ? current : juce::String("No output"));
+    playbackDeviceBtn.setButtonText("Output: " + label);
+    playbackDeviceBtn.setTooltip("Previews play through: " + (current.isNotEmpty() ? current : juce::String("no output device"))
+                                 + (playbackFollower->followsSystemDefault()
+                                        ? ". Follows the system default output (switch headphones in Windows / macOS and it follows)."
+                                        : ". Click to choose another output or the system default."));
+}
+
+void SerumFinderAudioProcessorEditor::showPlaybackDeviceMenu()
+{
+    if (playbackFollower == nullptr)
+        return;
+    const auto names = playbackFollower->outputNames();
+    const auto saved = sf::PlaybackDeviceFollower::savedChoice();
+    const bool followsDefault = playbackFollower->followsSystemDefault();
+    const auto defaultName = playbackFollower->systemDefaultName();
+
+    juce::PopupMenu menu;
+    menu.setLookAndFeel(&getLookAndFeel());  // follow the light / dark theme
+    menu.addSectionHeader("Play previews through:");
+    menu.addItem(1, "System default" + (defaultName.isNotEmpty() ? (" - " + defaultName) : juce::String()), true, followsDefault);
+    if (!names.isEmpty())
+    {
+        menu.addSeparator();
+        for (int i = 0; i < names.size(); ++i)
+            menu.addItem(i + 2, names[i], true, !followsDefault && names[i] == saved);
+    }
+    else
+    {
+        menu.addItem(100000, "No output devices found", false);
+    }
+
+    juce::Component::SafePointer<SerumFinderAudioProcessorEditor> safeThis(this);
+    menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&playbackDeviceBtn), [safeThis, names](int result) {
+        if (safeThis == nullptr || safeThis->playbackFollower == nullptr || result <= 0 || result == 100000)
+            return;
+        const auto choice = result == 1 ? juce::String() : names[result - 2];
+        safeThis->playbackFollower->choose(choice);
+        safeThis->updatePlaybackDeviceButton();
+        if (const auto err = safeThis->playbackFollower->lastError(); err.isNotEmpty())
+            safeThis->setQueryInfo("Could not open " + (choice.isNotEmpty() ? choice : juce::String("the default output")) + ": " + err,
+                                   SerumFinderAudioProcessor::UiState::InfoTone::Warning);
+    });
 }
 
 void SerumFinderAudioProcessorEditor::startSystemRecordingFromSavedSource()

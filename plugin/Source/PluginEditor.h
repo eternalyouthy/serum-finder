@@ -8,6 +8,7 @@
 #include "SFTheme.h"
 #include "SearchHistory.h"
 #include "SystemAudioRecorder.h"
+#include "PlaybackDevice.h"
 
 namespace sf
 {
@@ -359,6 +360,8 @@ private:
     void togglePlayFile(const juce::File& file, const juce::String& displayLabel, double startSec = 0.0, double endSec = -1.0);
     void seekAndPlayLoadedSample(double seekSec);
     void updatePlaybackIcons();
+    void showPlaybackDeviceMenu();
+    void updatePlaybackDeviceButton();
     void runSearchForFile(const juce::File& file);
     void scheduleSelectionSearch();
     // Desktop app on Windows: record what the computer plays (WASAPI loopback).
@@ -465,6 +468,9 @@ private:
     juce::Rectangle<int> liveWaveArea; // set in resized()
     PauseRecordButton pauseRecordBtn;  // right of recordBtn while recording
     sf::DropdownArrowButton recordSourceBtn;  // desktop app: right of recordBtn, picks the device
+    // Desktop app: where previews play (left of the volume slider); follows the system default output
+    juce::TextButton playbackDeviceBtn;
+    std::unique_ptr<sf::PlaybackDeviceFollower> playbackFollower;
     // Moving the fragment re-runs the search after a short pause (0 = nothing pending).
     juce::uint32 selectionSearchDueMs { 0 };
     juce::Label volumeLabel { {}, "Vol:" };

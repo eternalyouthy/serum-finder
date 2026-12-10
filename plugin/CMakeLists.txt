@@ -27,6 +27,7 @@ set(SERUM_FINDER_SOURCES
     Source/SFLogo.h
     Source/SFAbout.h
     Source/SearchHistory.h
+    Source/PlaybackDevice.h
     Source/SystemAudioRecorder.cpp
     Source/SystemAudioRecorder.h
 )
@@ -123,6 +124,11 @@ foreach(sf_target SerumFinder SerumFinderCapture)
     )
 endforeach()
 target_compile_definitions(SerumFinder PUBLIC SF_CAPTURE_PLUGIN=0)
+# Desktop app only: lets the editor pick / follow the output device (Source/PlaybackDevice.h)
+if(TARGET SerumFinder_Standalone)
+    target_sources(SerumFinder_Standalone PRIVATE Source/StandaloneHooks.cpp)
+    target_compile_options(SerumFinder_Standalone PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
+endif()
 target_compile_definitions(SerumFinderCapture PUBLIC SF_CAPTURE_PLUGIN=1)
 
 # 2. Minimalist Native GUI Installer (SerumFinderSetup.exe on Windows, SerumFinderSetup.app on macOS)
