@@ -2222,7 +2222,8 @@ void drawSectionTitle(juce::Graphics& g, const sf::Palette& p, juce::Rectangle<i
 
 // Checks / prepares the Python side the plugin needs (.venv with requirements.txt).
 // Modes: Check (is the venv importable?), Setup (create venv + pip install),
-// InstallPython (winget, per-user Python 3.12; no admin needed).
+// InstallPython (Windows: winget, per-user Python 3.12; macOS: a private Python 3.12 download;
+// no admin needed on either).
 class PythonEnvJob : public juce::Thread
 {
 public:
@@ -2270,24 +2271,10 @@ public:
             }
             // fall through to Setup with the freshly installed Python
 #elif JUCE_MAC
-            juce::File brew;
-            for (const auto& candidate : { "/opt/homebrew/bin/brew", "/usr/local/bin/brew" })
-                if (juce::File(candidate).existsAsFile()) { brew = juce::File(candidate); break; }
-            if (!brew.existsAsFile())
-            {
-                done(State::NoPython, {}, "Homebrew not found. Click Get Python 3.12, then press Check again.");
-                return;
-            }
-            emit("Installing Python 3.12 with Homebrew (this can take a few minutes)...");
-            const int code = runStreaming({ brew.getFullPathName(), "install", "python@3.12" });
-            if (threadShouldExit())
-                return;
-            if (code != 0 && findBasePython().isEmpty())
-            {
-                done(State::NoPython, {}, "Homebrew could not install Python 3.12 (exit code " + juce::String(code) +
-                                              "). Click Get Python 3.12, then press Check again.");
-                return;
-            }
+            // A private Python 3.12 just for Serum Finder: no Homebrew, no administrator password, and
+            // whatever other Pythons the Mac has (pyenv, uv, conda, ...) do not matter.
+            if (!installPrivatePython())
+                return;  // installPrivatePython() reported the error
             // fall through to Setup with the freshly installed Python
 #else
             done(State::NoPython, {}, "Install Python 3.12 (3.10-3.14 work) and its venv module (python3-venv) with your package manager, then press Check again.");
@@ -2534,6 +2521,89 @@ private:
                    .endsWith("ok");
     }
 
+#if JUCE_MAC
+    // Serum Finder's own Python: ~/Library/Application Support/SerumFinder/python. The venv links to it,
+    // so it must stay where it is.
+    static juce::File privatePythonDir() { return appDataDir().getChildFile("python"); }
+    static juce::File privatePythonExe() { return privatePythonDir().getChildFile("bin/python3.12"); }
+
+    // Downloads a relocatable CPython 3.12 build (python-build-standalone, the builds uv installs),
+    // checks its SHA-256 and unpacks it into privatePythonDir(). Pinned release; bump all four
+    // values together. The slice matches the one this Setup runs as, like python_arch in backend.json.
+    bool installPrivatePython()
+    {
+        static constexpr const char* kRelease = "20261211";
+        static constexpr const char* kVersion = "3.12.16";
+       #if defined(__arm64__) || defined(__aarch64__)
+        static constexpr const char* kTriple = "aarch64-apple-darwin";
+        static constexpr const char* kSha256 = "d23c2f686408b109ed02e3ad3aa23cbd7dcc2da2cc98b52a7992f1b368a74d97";
+       #else
+        static constexpr const char* kTriple = "x86_64-apple-darwin";
+        static constexpr const char* kSha256 = "d642d077d284f2cb95c9ddef23f186257f3383ea6a8d249c54cb4129f6f0a88e";
+       #endif
+        const juce::String fileName = juce::String("cpython-") + kVersion + "+" + kRelease + "-" + kTriple + "-install_only.tar.gz";
+        const juce::String url = juce::String("https://github.com/astral-sh/python-build-standalone/releases/download/")
+                               + kRelease + "/" + juce::URL::addEscapeChars(fileName, false);
+
+        const auto root = appDataDir();
+        const auto archive = root.getChildFile("python-download.tar.gz");
+        const auto staging = root.getChildFile("python-staging");
+        struct Cleanup
+        {
+            juce::File a, s;
+            ~Cleanup() { a.deleteFile(); s.deleteRecursively(); }
+        } cleanup { archive, staging };
+
+        auto fail = [this](const juce::String& msg) {
+            if (!threadShouldExit())
+                done(State::NoPython, {}, msg);
+            return false;
+        };
+
+        if (!root.createDirectory())
+            return fail("Could not create " + root.getFullPathName() + ".");
+        archive.deleteFile();
+        staging.deleteRecursively();
+
+        // curl, not juce::URL: no quarantine flag on the archive, and it follows GitHub's redirects.
+        emit("Downloading Python 3.12 for Serum Finder (about 22 MB)...");
+        const int curlRc = runStreaming({ "/usr/bin/curl", "--location", "--fail", "--silent", "--show-error",
+                                          "--retry", "3", "--connect-timeout", "30",
+                                          "--output", archive.getFullPathName(), url });
+        if (threadShouldExit())
+            return false;
+        if (curlRc != 0 || !archive.existsAsFile())
+            return fail("Could not download Python 3.12. Check the internet connection and press Install Python 3.12 again.");
+
+        const auto shaOut = captureOutput({ "/usr/bin/shasum", "-a", "256", archive.getFullPathName() }, 60000);
+        if (threadShouldExit())
+            return false;
+        if (!shaOut.upToFirstOccurrenceOf(" ", false, false).trim().equalsIgnoreCase(kSha256))
+            return fail("The downloaded Python 3.12 is damaged (checksum mismatch). Press Install Python 3.12 again.");
+
+        emit("Unpacking Python 3.12...");
+        if (!staging.createDirectory())
+            return fail("Could not create " + staging.getFullPathName() + ".");
+        const int tarRc = runStreaming({ "/usr/bin/tar", "-xzf", archive.getFullPathName(), "-C", staging.getFullPathName() });
+        if (threadShouldExit())
+            return false;
+        const auto unpacked = staging.getChildFile("python");
+        if (tarRc != 0 || !unpacked.getChildFile("bin/python3.12").existsAsFile())
+            return fail("Could not unpack Python 3.12.");
+
+        // Replace an older private copy: a venv on it is checked and rebuilt by Setup if needed.
+        if (privatePythonDir().exists() && !privatePythonDir().deleteRecursively())
+            return fail("Could not replace " + privatePythonDir().getFullPathName() + ". Close Serum Finder and your DAW, then try again.");
+        if (!unpacked.moveFileTo(privatePythonDir()))
+            return fail("Could not move Python 3.12 into " + privatePythonDir().getFullPathName() + ".");
+
+        if (!probePython({ privatePythonExe().getFullPathName() }).ok)
+            return fail("The downloaded Python 3.12 does not start on this Mac.");
+        emit("Python 3.12 installed.");
+        return true;
+    }
+#endif
+
     struct ProbeInfo
     {
         bool ok = false;
@@ -2682,6 +2752,7 @@ private:
 #elif JUCE_MAC
         // Finder-launched .app bundles have minimal PATH, so check known install locations explicitly.
         juce::StringArray candidates;
+        candidates.add(privatePythonExe().getFullPathName());  // Serum Finder's own copy (Install Python 3.12)
         for (const auto* ver : { "3.12", "3.11", "3.13", "3.14", "3.10" })
         {
             candidates.add("/Library/Frameworks/Python.framework/Versions/" + juce::String(ver) + "/bin/python3");
@@ -2764,20 +2835,7 @@ public:
             show(primaryBtn, tr("Install components"), onSetup);
         else if (!busy && s == PythonEnvJob::State::NoPython)
         {
-#if JUCE_MAC
-            const bool hasBrew = juce::File("/opt/homebrew/bin/brew").existsAsFile()
-                                 || juce::File("/usr/local/bin/brew").existsAsFile();
-            if (hasBrew)
-            {
-                show(primaryBtn, tr("Install Python 3.12"), onInstallPython);
-                show(secondaryBtn, tr("Check again"), onRecheck);
-            }
-            else
-            {
-                show(primaryBtn, tr("Get Python 3.12"), onDownload);
-                show(secondaryBtn, tr("Check again"), onRecheck);
-            }
-#elif JUCE_WINDOWS
+#if JUCE_MAC || JUCE_WINDOWS
             show(primaryBtn, tr("Install Python 3.12"), onInstallPython);
             show(secondaryBtn, tr("Check again"), onRecheck);
 #else
@@ -2834,7 +2892,7 @@ public:
         auto sub = detail.isNotEmpty() ? trMessage(detail)
                                        : (state == PythonEnvJob::State::NoPython
 #if JUCE_MAC
-                                              ? tr("Install Python 3.12 via Homebrew or python.org, then press Check again.")
+                                              ? tr("Downloads Python 3.12 just for Serum Finder (about 22 MB). No password needed.")
 #elif JUCE_WINDOWS
                                               ? tr("Installs per-user, no admin needed. Or get it from python.org and press Check again.")
 #else
