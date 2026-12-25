@@ -3883,6 +3883,8 @@ void SerumFinderAudioProcessorEditor::toggleLibraryEnabled(int row, bool enabled
     {
         libraries.getReference(row).enabled = enabled;
         librariesListBox.repaintRow(row);
+        if (isIndexing)
+            saveConfigAsync();  // the running indexer follows it before its next batch
     }
 }
 
@@ -3906,22 +3908,29 @@ void SerumFinderAudioProcessorEditor::removeLibraryAtRow(int row)
         librariesListBox.updateContent();
         resized();  // the folder list is as tall as its rows
         librariesListBox.repaint();
+        if (isIndexing)
+            saveConfigAsync();  // the running indexer follows it before its next batch
     }
 }
 
 void SerumFinderAudioProcessorEditor::loadConfigAsync()
 {
+    if (configLoadBusy)
+        return;
+    configLoadBusy = true;
     juce::Component::SafePointer<SerumFinderAudioProcessorEditor> safeThis(this);
     juce::Thread::launch([safeThis, aliveFlag = alive, client = backend] {
         if (!aliveFlag->load(std::memory_order_acquire))
             return;
         juce::var cfg;
-        if (!client->getConfig(cfg))
-            return;
+        const bool ok = client->getConfig(cfg) && cfg.getDynamicObject() != nullptr;
 
-        juce::MessageManager::callAsync([safeThis, cfg] {
+        juce::MessageManager::callAsync([safeThis, cfg, ok] {
             if (safeThis == nullptr)
                 return;
+            safeThis->configLoadBusy = false;
+            if (! ok)
+                return;  // asked again with the next backend status
             safeThis->configLoaded = true;
             if (auto* obj = cfg.getDynamicObject())
             {
@@ -3998,6 +4007,15 @@ void SerumFinderAudioProcessorEditor::autoDetectPathsAsync()
 
 void SerumFinderAudioProcessorEditor::saveConfigAsync()
 {
+    if (! configLoaded)
+    {
+        // The lists here are still defaults: saving them would overwrite the user's folders
+        indexStatsLabel.setText("Still reading the settings from the backend. Try again in a moment.",
+                                juce::dontSendNotification);
+        loadConfigAsync();
+        return;
+    }
+
     auto* root = new juce::DynamicObject();
     root->setProperty("serum1_plugin_path", s1PluginEdit.getText().trim());
     root->setProperty("serum2_plugin_path", s2PluginEdit.getText().trim());
@@ -4037,6 +4055,15 @@ void SerumFinderAudioProcessorEditor::startIndexingAsync()
 {
     if (isIndexing)
         return;
+
+    if (! configLoaded)
+    {
+        // The lists here are still defaults: saving them would overwrite the user's folders
+        indexStatsLabel.setText("Still reading the settings from the backend. Try again in a moment.",
+                                juce::dontSendNotification);
+        loadConfigAsync();
+        return;
+    }
 
     auto* root = new juce::DynamicObject();
     root->setProperty("serum1_plugin_path", s1PluginEdit.getText().trim());
@@ -4095,30 +4122,45 @@ void SerumFinderAudioProcessorEditor::stopIndexingAsync()
 
 void SerumFinderAudioProcessorEditor::setIndexSpeedAsync(const juce::String& speed)
 {
-    if (speed == indexSpeed && speedError.isEmpty() && speedRequestsInFlight == 0)
+    if (speed == indexSpeed && speedError.isEmpty())
         return;
-    const auto previous = indexSpeed;
+    if (confirmedSpeed.isEmpty())
+        confirmedSpeed = indexSpeed;
     indexSpeed = speed;
     speedError.clear();
     speedChangedAtMs = juce::Time::getMillisecondCounter();
-    ++speedRequestsInFlight;
-    const int seq = ++speedRequestSeq;
+    ++speedRequestSeq;
     updateSpeedUi();
+    // One save at a time: parallel ones could reach the backend in the wrong order
+    if (speedRequestsInFlight == 0)
+        sendIndexSpeed();
+}
 
+void SerumFinderAudioProcessorEditor::sendIndexSpeed()
+{
+    speedRequestsInFlight = 1;
     juce::Component::SafePointer<SerumFinderAudioProcessorEditor> safeThis(this);
-    juce::Thread::launch([safeThis, aliveFlag = alive, client = backend, speed, previous, seq] {
+    juce::Thread::launch([safeThis, aliveFlag = alive, client = backend, speed = indexSpeed, seq = speedRequestSeq] {
         if (!aliveFlag->load(std::memory_order_acquire))
             return;
         client->ensureBackendStarted();
         juce::String err;
         const bool ok = client->setIndexingSpeed(speed, err);
-        juce::MessageManager::callAsync([safeThis, ok, err, previous, seq] {
+        juce::MessageManager::callAsync([safeThis, ok, err, speed, seq] {
             if (safeThis == nullptr)
                 return;
-            safeThis->speedRequestsInFlight = juce::jmax(0, safeThis->speedRequestsInFlight - 1);
-            if (!ok && seq == safeThis->speedRequestSeq)
+            safeThis->speedRequestsInFlight = 0;
+            ++safeThis->statusSeq;  // a status asked for before this save shows the old speed
+            if (ok)
+                safeThis->confirmedSpeed = speed;
+            if (seq != safeThis->speedRequestSeq)
             {
-                safeThis->indexSpeed = previous;
+                safeThis->sendIndexSpeed();  // clicked again meanwhile
+                return;
+            }
+            if (! ok)
+            {
+                safeThis->indexSpeed = safeThis->confirmedSpeed;
                 safeThis->speedError = err;
             }
             safeThis->updateSpeedUi();
@@ -4222,14 +4264,14 @@ void SerumFinderAudioProcessorEditor::pollIndexStatusAsync()
     if (pollBusy->exchange(true))
         return;
     juce::Component::SafePointer<SerumFinderAudioProcessorEditor> safeThis(this);
-    juce::Thread::launch([safeThis, client = backend, busy = pollBusy] {
+    juce::Thread::launch([safeThis, client = backend, busy = pollBusy, seq = statusSeq] {
         juce::var status;
         const bool ok = client->getIndexStatus(status);
         busy->store(false);
         if (!ok)
             return;
 
-        juce::MessageManager::callAsync([safeThis, status] {
+        juce::MessageManager::callAsync([safeThis, status, seq] {
             if (safeThis == nullptr)
                 return;
             if (auto* obj = status.getDynamicObject())
@@ -4244,8 +4286,11 @@ void SerumFinderAudioProcessorEditor::pollIndexStatusAsync()
                 int pending = static_cast<int>(obj->getProperty("pending"));
                 auto cur = obj->getProperty("current_preset").toString();
                 // The speed may also be changed in Setup; a click still being saved wins
-                if (obj->hasProperty("speed") && safeThis->speedRequestsInFlight == 0)
+                if (obj->hasProperty("speed") && safeThis->speedRequestsInFlight == 0 && seq == safeThis->statusSeq)
+                {
                     safeThis->indexSpeed = sf::indexspeed::normalize(obj->getProperty("speed").toString());
+                    safeThis->confirmedSpeed = safeThis->indexSpeed;
+                }
                 safeThis->indexWorkers = running ? static_cast<int>(obj->getProperty("workers")) : 0;
                 safeThis->indexedCount = indexed;
                 safeThis->pendingCount = pending;
@@ -4286,7 +4331,8 @@ void SerumFinderAudioProcessorEditor::pollIndexStatusAsync()
                     safeThis->indexStatsLabel.setText("Idle  |  No presets indexed yet.", juce::dontSendNotification);
                 }
 
-                if (auto* logs = obj->getProperty("logs").getArray())
+                // Laying out 200 lines on every poll is wasted while the tab is closed
+                if (auto* logs = obj->getProperty("logs").getArray(); logs != nullptr && safeThis->indexLogBox.isShowing())
                 {
                     juce::String joined;
                     for (const auto& l : *logs)

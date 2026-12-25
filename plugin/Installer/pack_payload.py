@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import os
 import stat
+import time
 from pathlib import Path
 import zipfile
 
@@ -158,10 +159,12 @@ def main() -> int:
         return 0
 
     tmp_zip = args.out_zip.with_suffix(".zip.tmp")
-    fixed_dt = (2026, 1, 1, 0, 0, 0)
+    # Build time, not a fixed date: Python reuses a .pyc whose recorded source time and size match,
+    # so an update that kept a file's size would go on running the old code.
+    build_dt = time.localtime()[:6]
     with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
         for arcname, data, mode in entries:
-            zi = zipfile.ZipInfo(arcname, date_time=fixed_dt)
+            zi = zipfile.ZipInfo(arcname, date_time=build_dt)
             zi.compress_type = zipfile.ZIP_DEFLATED
             zi.external_attr = (mode & 0xFFFF) << 16
             zf.writestr(zi, data)

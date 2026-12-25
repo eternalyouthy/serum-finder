@@ -152,6 +152,7 @@ inline const std::unordered_map<std::string, const char*>& table()
           "Остановить индексацию и пользоваться плагином с уже готовыми пресетами" },
         { "about {0} left", "осталось около {0}" },
         { "estimating time...", "оцениваю время..." },
+        { "almost done, saving the index...", "почти готово, сохраняю индекс..." },
         { "Installed to ", "Установлено в " },
         { "desktop app on the Desktop and in the Start menu", "приложение на Рабочем столе и в меню «Пуск»" },
         { "desktop app in your applications menu", "приложение в меню приложений" },

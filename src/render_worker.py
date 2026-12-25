@@ -10,6 +10,7 @@ from pathlib import Path
 
 import numpy as np
 
+from src.proc_priority import keep_timer_resolution
 from src.renderer import BatchHostSession
 
 
@@ -71,7 +72,8 @@ def _exit_when_parent_dies() -> None:
 
 
 # Signals a native crash inside Serum ends the worker with.
-_NATIVE_CRASH_SIGNALS = ("SIGSEGV", "SIGBUS", "SIGILL", "SIGFPE", "SIGABRT")
+# SIGTRAP: how libmalloc reports a corrupted heap on Apple Silicon.
+_NATIVE_CRASH_SIGNALS = ("SIGSEGV", "SIGBUS", "SIGILL", "SIGFPE", "SIGABRT", "SIGTRAP", "SIGSYS")
 
 
 def _exit_quietly_on_native_crash() -> None:
@@ -113,41 +115,48 @@ def _suppress_windows_crash_dialogs() -> None:
 
         # SEM_FAILCRITICALERRORS (0x0001) | SEM_NOGPFAULTERRORBOX (0x0002)
         ctypes.windll.kernel32.SetErrorMode(0x0001 | 0x0002)
+        # Heap corruption ends the process by fail-fast, which SetErrorMode does not cover
+        ctypes.WinDLL("kernel32").WerSetFlags(0x0020)  # WER_FAULT_REPORTING_NO_UI
     except Exception:
         pass
 
 
+def _windows_peak_memory() -> int:
+    """Peak of working set / commit of this process."""
+    import ctypes
+    from ctypes import wintypes
+
+    class _Counters(ctypes.Structure):
+        _fields_ = [
+            ("cb", wintypes.DWORD),
+            ("PageFaultCount", wintypes.DWORD),
+            ("PeakWorkingSetSize", ctypes.c_size_t),
+            ("WorkingSetSize", ctypes.c_size_t),
+            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+            ("PagefileUsage", ctypes.c_size_t),
+            ("PeakPagefileUsage", ctypes.c_size_t),
+        ]
+
+    c = _Counters()
+    c.cb = ctypes.sizeof(_Counters)
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.GetCurrentProcess.restype = wintypes.HANDLE
+    k32.K32GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(_Counters), wintypes.DWORD]
+    k32.K32GetProcessMemoryInfo.restype = wintypes.BOOL
+    if not k32.K32GetProcessMemoryInfo(k32.GetCurrentProcess(), ctypes.byref(c), c.cb):
+        return 0
+    # Working set = RAM in use; pagefile usage = commit (what counts toward MemoryError).
+    return int(max(c.PeakWorkingSetSize, c.PeakPagefileUsage))
+
+
 def _peak_memory_bytes() -> int:
-    """This process's peak memory so far (0 if unknown). The indexer sizes later rounds by it."""
+    """This process's peak memory so far (0 if unknown). The indexer sizes later workers by it."""
     try:
         if sys.platform == "win32":
-            import ctypes
-            from ctypes import wintypes
-
-            class _Counters(ctypes.Structure):
-                _fields_ = [
-                    ("cb", wintypes.DWORD),
-                    ("PageFaultCount", wintypes.DWORD),
-                    ("PeakWorkingSetSize", ctypes.c_size_t),
-                    ("WorkingSetSize", ctypes.c_size_t),
-                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
-                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
-                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
-                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
-                    ("PagefileUsage", ctypes.c_size_t),
-                    ("PeakPagefileUsage", ctypes.c_size_t),
-                ]
-
-            c = _Counters()
-            c.cb = ctypes.sizeof(_Counters)
-            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            k32.GetCurrentProcess.restype = wintypes.HANDLE
-            k32.K32GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(_Counters), wintypes.DWORD]
-            k32.K32GetProcessMemoryInfo.restype = wintypes.BOOL
-            if not k32.K32GetProcessMemoryInfo(k32.GetCurrentProcess(), ctypes.byref(c), c.cb):
-                return 0
-            # Working set = RAM in use; pagefile usage = commit (what counts toward MemoryError).
-            return int(max(c.PeakWorkingSetSize, c.PeakPagefileUsage))
+            return _windows_peak_memory()
         import resource
 
         peak = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
@@ -169,6 +178,7 @@ def _lower_priority_posix() -> None:
 def main() -> int:
     _lower_priority_posix()
     _suppress_windows_crash_dialogs()
+    keep_timer_resolution()
     _exit_quietly_on_native_crash()
     _exit_when_parent_dies()
     if len(sys.argv) < 2:
@@ -187,6 +197,9 @@ def main() -> int:
     anchor_dir = Path(job["anchor_dir"]) if not query_mode else None
     if anchor_dir is not None:
         anchor_dir.mkdir(parents=True, exist_ok=True)
+        # The indexer reads this process's memory by its pid (a venv's python.exe on Windows is only
+        # a launcher: the pid Popen returns is not this one)
+        print(json.dumps({"event": "start", "pid": os.getpid()}), flush=True)
 
     try:
         session = BatchHostSession(
@@ -198,6 +211,7 @@ def main() -> int:
             note_duration=float(job.get("note_duration", 2.0)),
             tail_duration=float(job.get("tail_duration", 1.0)),
             disable_s2_clips=bool(job.get("disable_s2_clips", True)),
+            fresh_instance_per_preset=True,
         )
         # Loading the plugin may install its own crash handlers; ours must win
         _exit_quietly_on_native_crash()
@@ -223,6 +237,7 @@ def main() -> int:
         output_wav = Path(item["output_wav"])
         raw_low = item.get("output_low_wav")
         output_low = Path(raw_low) if raw_low else None
+        _exit_quietly_on_native_crash()  # the plugin may have replaced the handlers meanwhile
         try:
             _, written_low, feats, clips, notes, clap_wf = session.render_preset(
                 preset_path,
@@ -254,6 +269,10 @@ def main() -> int:
                 flush=True,
             )
         except Exception as exc:
+            if session.broken:
+                # Not this preset's fault: exit without a result, the indexer tries it in a new worker
+                print(str(exc), file=sys.stderr, flush=True)
+                return 3
             print(
                 json.dumps(
                     {

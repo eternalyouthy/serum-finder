@@ -219,7 +219,8 @@ from config import (
 )
 from src.embedder import AudioTooLongError, ClapEmbedder, InvalidAudioError
 from src.index_eta import IndexEta
-from src.indexer import PresetIndexer
+from src.index_job import run_index_job
+from src.indexer import _EXPORT_PENDING_META_KEY, PresetIndexer, _ExportCancelled
 from src.search import (
     MAX_TOP_K,
     VALID_SYNTH_FILTERS,
@@ -239,6 +240,8 @@ _refresh_cond = threading.Condition(_state_lock)
 _refresh_gen: int = 0
 _refresh_completed_gen: int = 0
 _refresh_worker_active: bool = False
+_refresh_statistics: bool = False  # also work out the search statistics after the quick export
+_libs_changed_while_indexing: bool = False
 _refresh_thread: threading.Thread | None = None
 _write_startup_status("loading")
 _config: AppConfig = load_config()
@@ -265,10 +268,39 @@ _index_status: dict[str, Any] = {
 async def _lifespan(_app: FastAPI):
     write_backend_discovery_file(_config)
     _write_startup_status("ready")
+    threading.Thread(target=_publish_unexported_presets, daemon=True).start()
     yield
 
 
 app = FastAPI(title="Serum Finder Local Backend", version="1.5.1", lifespan=_lifespan)
+
+
+_LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+def _is_local_client(headers: Any) -> bool:
+    """False for requests a web page caused: the plugin, Setup and scripts send none of these.
+
+    Without this any site open in a browser could start or stop indexing, or (DNS rebinding) read
+    the configuration and point a plugin path at a file of its choice.
+    """
+    if headers.get("origin") is not None:
+        return False
+    if headers.get("sec-fetch-site", "none").strip().lower() != "none":
+        return False
+    own = str(_config.backend_host).strip().lower()
+    if own not in _LOCAL_HOSTS:
+        return True  # the user opened the backend to other machines on purpose
+    host = headers.get("host", "").strip().lower()
+    host = host[1:].split("]", 1)[0] if host.startswith("[") else host.rsplit(":", 1)[0]
+    return host in _LOCAL_HOSTS
+
+
+@app.middleware("http")
+async def _only_local_clients(request: Request, call_next: Any) -> Any:
+    if not _is_local_client(request.headers):
+        return JSONResponse(status_code=403, content={"detail": "Only local programs may use this backend."})
+    return await call_next(request)
 
 
 @app.exception_handler(Exception)
@@ -397,9 +429,48 @@ def _validate_search_params(
     return top_k, norm_synth
 
 
+class _YieldToNewerWork:
+    """Stop signal for the search statistics: indexing started, or the folders changed again."""
+
+    def __init__(self, gen: int) -> None:
+        self._gen = gen
+
+    def is_set(self) -> bool:
+        return bool(_index_status["running"]) or _refresh_gen != self._gen
+
+
+def _request_refresh_locked(statistics: bool) -> int:
+    """Export the index again in the background (call with _refresh_cond held)."""
+    global _refresh_gen, _refresh_worker_active, _refresh_thread, _refresh_statistics
+    _refresh_gen += 1
+    _refresh_statistics = _refresh_statistics or statistics
+    if not _refresh_worker_active:
+        _refresh_worker_active = True
+        _refresh_thread = threading.Thread(target=_refresh_worker, daemon=True)
+        _refresh_thread.start()
+    return _refresh_gen
+
+
+def _publish_unexported_presets() -> None:
+    """Presets that were indexed but not exported (the run was killed) could not be found."""
+    try:
+        with _state_lock:
+            cfg = _config
+        if not (cfg.index_dir / "presets.db").is_file():
+            return
+        with PresetIndexer(config=cfg, read_only=True)._connect_readonly() as conn:
+            row = conn.execute("SELECT 1 FROM meta WHERE key = ?", (_EXPORT_PENDING_META_KEY,)).fetchone()
+        if row is not None:
+            with _refresh_cond:
+                if not _index_status["running"]:
+                    _request_refresh_locked(statistics=False)
+    except Exception as exc:
+        print(f"[server] Warning: could not check for unexported presets: {exc}", file=sys.stderr)
+
+
 def _refresh_worker() -> None:
-    """Single coalescing worker that serializes config-triggered index exports."""
-    global _refresh_completed_gen, _refresh_worker_active
+    """Single coalescing worker that serializes index exports outside of indexing."""
+    global _refresh_completed_gen, _refresh_worker_active, _refresh_statistics
     try:
         while True:
             with _refresh_cond:
@@ -407,6 +478,7 @@ def _refresh_worker() -> None:
                     _refresh_worker_active = False
                     return
                 target_gen = _refresh_gen
+                statistics, _refresh_statistics = _refresh_statistics, False
                 if _index_status["running"]:
                     _refresh_completed_gen = target_gen
                     _refresh_worker_active = False
@@ -420,8 +492,17 @@ def _refresh_worker() -> None:
                 if not indexing_now and (cfg_snapshot.index_dir / "presets.db").is_file():
                     try:
                         indexer = PresetIndexer(config=cfg_snapshot, embedder=_embedder, timbre=_timbre)
-                        indexer.export_index()
+                        # The quick export makes the change visible; the statistics can take minutes
+                        indexer.export_index(compute_hub_stats=False)
                         _search_engine.reload_if_needed()
+                        with _refresh_cond:
+                            _refresh_completed_gen = max(_refresh_completed_gen, target_gen)
+                            _refresh_cond.notify_all()
+                        if statistics:
+                            indexer.export_index(stop_event=_YieldToNewerWork(target_gen))
+                            _search_engine.reload_if_needed()
+                    except _ExportCancelled:
+                        pass
                     except Exception as exc:
                         print(
                             f"[server] Warning: failed to refresh index after library change: {exc}",
@@ -444,7 +525,7 @@ def _refresh_worker() -> None:
 
 @app.get("/health")
 def health() -> dict[str, Any]:
-    stats = _search_engine.stats()
+    stats = _search_engine.stats_nowait()
     with _state_lock:
         indexing = bool(_index_status["running"])
     return {
@@ -472,7 +553,7 @@ def get_detected_paths() -> dict[str, Any]:
 
 @app.post("/config")
 def update_config(req: ConfigUpdateRequest) -> dict[str, Any]:
-    global _refresh_gen, _refresh_worker_active, _refresh_thread
+    global _libs_changed_while_indexing
     parsed_libs: list[PresetLibraryConfig] = []
     for lib in req.preset_libraries:
         resolved_lib = resolve_path(lib.path, PROJECT_ROOT)
@@ -498,9 +579,7 @@ def update_config(req: ConfigUpdateRequest) -> dict[str, Any]:
 
     target_gen: int | None = None
     with _refresh_cond:
-        if _index_status["running"]:
-            raise HTTPException(status_code=409, detail="Stop indexing before changing configuration.")
-
+        # Allowed while indexing: the indexer reads config.json again before it starts new batches
         old_libs = _lib_signature(_config.preset_libraries)
         _config.serum1_plugin_path = s1_path
         _config.serum2_plugin_path = s2_path
@@ -511,13 +590,10 @@ def update_config(req: ConfigUpdateRequest) -> dict[str, Any]:
         result = _config.to_dict()
         libs_changed = old_libs != new_libs
         db_exists = (_config.index_dir / "presets.db").is_file()
-        if libs_changed and db_exists:
-            _refresh_gen += 1
-            target_gen = _refresh_gen
-            if not _refresh_worker_active:
-                _refresh_worker_active = True
-                _refresh_thread = threading.Thread(target=_refresh_worker, daemon=True)
-                _refresh_thread.start()
+        if libs_changed and _index_status["running"]:
+            _libs_changed_while_indexing = True
+        elif libs_changed and db_exists:
+            target_gen = _request_refresh_locked(statistics=True)
             # Wait briefly so normal libraries refresh synchronously before returning,
             # while large libraries never exceed the plugin's HTTP timeout.
             _refresh_cond.wait_for(
@@ -758,7 +834,6 @@ def start_indexing(req: IndexStartRequest | None = None) -> dict[str, Any]:
         _index_status["workers"] = 0
         _index_status["logs"] = ["Starting indexing job..."]
         _index_eta = IndexEta()
-        _index_eta.update(seed_counts.get("pending", 0))
         eta = _index_eta
 
     def _progress_cb(info: dict[str, Any]) -> None:
@@ -766,8 +841,8 @@ def start_indexing(req: IndexStartRequest | None = None) -> dict[str, Any]:
             for key in ("total", "indexed", "rendered", "failed", "pending", "current_preset", "workers"):
                 if key in info:
                     _index_status[key] = info[key]
-            if "pending" in info:
-                eta.update(info["pending"])
+            if isinstance(info.get("eta_work"), dict):
+                eta.update(info["eta_work"], bool(info.get("eta_measured")))
             if info.get("log"):
                 logs = _index_status["logs"]
                 logs.append(str(info["log"]))
@@ -775,27 +850,26 @@ def start_indexing(req: IndexStartRequest | None = None) -> dict[str, Any]:
                     del logs[: len(logs) - 200]
 
     def _worker() -> None:
+        global _libs_changed_while_indexing
+        clean = False
         try:
             # Wait for any in-flight config-triggered export to finish before indexing
             with _export_lock:
                 pass
-            with _state_lock:
-                cfg = _config
-            indexer = PresetIndexer(config=cfg, embedder=_embedder, timbre=_timbre)
-            indexer.run(
-                limit=req.limit,
-                retry_failed=req.retry_failed,
-                stop_event=_index_stop_event,
-                progress_cb=_progress_cb,
-            )
+            assert _index_stop_event is not None
+            clean = run_index_job(cfg_snapshot.index_dir, req.limit, req.retry_failed, _index_stop_event, _progress_cb)
             _search_engine.reload_if_needed()
         except Exception as exc:
             _append_log(f"Indexer error: {exc}")
         finally:
-            with _state_lock:
+            with _refresh_cond:
                 _index_status["running"] = False
                 _index_status["current_preset"] = ""
                 _index_status["workers"] = 0
+                # Folders switched after the indexer looked last, or it died before its export
+                if _libs_changed_while_indexing or not clean:
+                    _libs_changed_while_indexing = False
+                    _request_refresh_locked(statistics=False)
 
     _index_thread = threading.Thread(target=_worker, daemon=True)
     _index_thread.start()
@@ -869,18 +943,34 @@ def reveal_in_explorer(req: RevealRequest) -> dict[str, Any]:
     return {"ok": True}
 
 
+def _serve(server: uvicorn.Server) -> None:
+    import asyncio
+
+    # Windows' default (proactor) loop closes the listening socket for good when a client hangs up
+    # before its connection is accepted (WinError 64): the process lives on but never answers again.
+    loop = asyncio.SelectorEventLoop() if sys.platform == "win32" else asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    try:
+        loop.run_until_complete(server.serve())
+    finally:
+        loop.close()
+
+
 def main() -> None:
     cfg = load_config()
     _write_startup_status("binding")
     _exit_if_port_taken(cfg.backend_host, cfg.backend_port)  # taken while we were importing?
     has_tty = _is_tty(sys.stderr)
-    uvicorn.run(
-        app,
-        host=cfg.backend_host,
-        port=cfg.backend_port,
-        log_level="info",
-        log_config=uvicorn.config.LOGGING_CONFIG if has_tty else None,
+    server = uvicorn.Server(
+        uvicorn.Config(
+            app,
+            host=cfg.backend_host,
+            port=cfg.backend_port,
+            log_level="info",
+            log_config=uvicorn.config.LOGGING_CONFIG if has_tty else None,
+        )
     )
+    _serve(server)
 
 
 if __name__ == "__main__":

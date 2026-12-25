@@ -6,7 +6,8 @@ To find the actual preset we compare the sound itself:
 
 * Audio is analysed on a semitone-spaced constant-Q axis (MIDI 24..95), so transposing a
   note is a plain shift along the frequency axis.
-* Every preset is rendered at ANCHOR_NOTES (C1..F#5, every 6 semitones). A query is compared against
+* Every preset is rendered at RENDER_NOTES (C1..C5, every octave; presets indexed before 2026-12-25
+  at ANCHOR_NOTES, C1..F#5, every 6 semitones). A query is compared against
   each anchor with a +-MAX_SHIFT semitone search, so any played note lands within a few
   semitones of a real render and filter/formant mismatch stays small. In the bass register
   an anchor *below* the played note matches far better than one above it (0.93 vs 0.76 at
@@ -21,6 +22,8 @@ velocity and MP3 encoding (see README "Matching accuracy").
 from __future__ import annotations
 
 from pathlib import Path
+import threading
+from typing import Any
 import warnings
 
 import librosa
@@ -43,8 +46,62 @@ FEATURE_DIM = N_BINS * N_SEGMENTS
 TIMBRE_DIM = 256
 
 ANCHOR_NOTES = [24, 30, 36, 42, 48, 54, 60, 66, 72, 78]
+# What a preset is rendered at since 2026-12-25: C1, C2, C3, C4, C5, half the renders. Every note is
+# also in ANCHOR_NOTES (the slots of the index), rendered exactly as before, so presets indexed with
+# all ten notes stay valid next to these: no FEATURE_VERSION change, no re-index.
+RENDER_NOTES = [24, 36, 48, 60, 72]
 ANCHOR_NOTE_SEC = 0.95  # gives full 1.0 s clip for learned encoder while keeping 0.6 s fp unchanged
 ANCHOR_TAIL_SEC = 0.05
+
+
+_CQT_CACHE_MAX = 64
+_cqt_cache_lock = threading.Lock()
+_cqt_cache_installed = False
+
+
+def _cache_cqt_filters() -> None:
+    """Keep librosa's CQT filter bank between calls instead of rebuilding it for every note.
+
+    The filters depend only on the settings, never on the audio, and building them took two thirds
+    of spectrogram(). librosa scales the returned basis in place, so callers get copies and the
+    result is bit-identical. This hooks a private librosa function: if a version does not have it,
+    nothing is cached and everything works as before.
+    """
+    global _cqt_cache_installed
+    if _cqt_cache_installed:
+        return
+    with _cqt_cache_lock:
+        if _cqt_cache_installed:
+            return
+        try:
+            import librosa.core.constantq as cq
+
+            name = "__vqt_filter_fft"
+            build = getattr(cq, name)
+            cache: dict[Any, Any] = {}
+
+            def _key(value: Any) -> Any:
+                if isinstance(value, np.ndarray):
+                    return (value.dtype.str, value.shape, value.tobytes())
+                return (type(value).__name__, value)
+
+            def cached(*args: Any, **kwargs: Any) -> Any:
+                try:
+                    key = (tuple(map(_key, args)), tuple((k, _key(v)) for k, v in sorted(kwargs.items())))
+                    hit = cache.get(key)
+                except TypeError:  # an argument that cannot be a key
+                    return build(*args, **kwargs)
+                if hit is None:
+                    hit = build(*args, **kwargs)
+                    if len(cache) < _CQT_CACHE_MAX:
+                        cache[key] = hit
+                basis, n_fft, lengths = hit
+                return basis.copy(), n_fft, np.array(lengths, copy=True)
+
+            setattr(cq, name, cached)
+        except Exception:
+            pass
+        _cqt_cache_installed = True
 
 
 def load_mono(audio_path: Path, sr: int = FEATURE_SR) -> np.ndarray:
@@ -85,6 +142,7 @@ def spectrogram(y: np.ndarray) -> np.ndarray:
         # Silence: an all-zero spectrogram -> zero fingerprint, which matches nothing.
         # (power_to_db on all-zero power would otherwise turn it into a flat +20 dB image.)
         return np.zeros((N_BINS, N_SEGMENTS), dtype=np.float32)
+    _cache_cqt_filters()
     with warnings.catch_warnings():
         warnings.filterwarnings(
             "ignore",

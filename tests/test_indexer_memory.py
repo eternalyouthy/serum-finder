@@ -27,7 +27,11 @@ def _make_indexer(root: Path, n_presets: int, render_workers: int) -> PresetInde
     lib_dir.mkdir()
     for i in range(n_presets):
         (lib_dir / f"P{i:03d}.fxp").write_bytes(f"preset-{i}".encode())
+    plugin = root / "Serum.vst3"  # only has to exist: rendering is mocked
+    plugin.write_bytes(b"x")
     cfg = AppConfig(
+        serum1_plugin_path=plugin,
+        serum2_plugin_path=plugin,
         preset_libraries=[PresetLibraryConfig(name="L1", synth="serum1", path=lib_dir, enabled=True)],
         cache_dir=root / "cache",
         index_dir=root / "index",
@@ -187,19 +191,33 @@ class TestSpeedChangesWhileIndexing(unittest.TestCase):
             workers = [(i.get("speed"), i.get("workers")) for i in logs if "workers" in i]
             self.assertEqual(workers[:2], [("max", 3), ("half", 2)])
 
-    def test_worker_peak_memory_is_remembered_per_synth(self) -> None:
+    def test_worker_peaks_are_remembered_per_synth(self) -> None:
+        mb = 1024**2
         with tempfile.TemporaryDirectory() as td:
             idx = _make_indexer(Path(td), n_presets=1, render_workers=1)
-            self.assertEqual(idx._worker_mem_estimate({"serum2"}), cfg_mod.RENDER_WORKER_MEM_BYTES_BY_SYNTH["serum2"])
-            idx._note_worker_peak("serum1", 700 * 1024**2)
+            default_s2 = cfg_mod.RENDER_WORKER_MEM_BYTES_BY_SYNTH["serum2"]
+            self.assertEqual(idx._worker_mem_estimate({"serum2"}), default_s2)
+            idx._set_meta("render_worker_peak_bytes_serum1", str(6 * GB))  # old key: ignored
+            idx._load_worker_peaks()
+            idx._note_worker_peak("serum1", 700 * mb)
             idx._note_worker_peak("serum1", "bogus")
-            saved = idx._save_worker_peaks({})
-            self.assertEqual(saved, {"serum1": 700 * 1024**2})
+            idx._save_worker_peaks()
             fresh = PresetIndexer(config=idx.config, embedder=_NoModel(), timbre=_NoModel())
             fresh._load_worker_peaks()
-            self.assertEqual(fresh._worker_mem_estimate({"serum1"}), int(700 * 1024**2 * 1.15))
-            # A round mixing synths is sized for the larger one
-            self.assertEqual(fresh._worker_mem_estimate({"serum1", "serum2"}), cfg_mod.RENDER_WORKER_MEM_BYTES_BY_SYNTH["serum2"])
+            self.assertEqual(fresh._worker_mem_estimate({"serum1"}), int(700 * mb * 1.15))
+            # Workers of both synths side by side are sized for the larger one
+            self.assertEqual(fresh._worker_mem_estimate({"serum1", "serum2"}), default_s2)
+
+    def test_one_heavy_preset_does_not_pin_the_estimate(self) -> None:
+        mb = 1024**2
+        with tempfile.TemporaryDirectory() as td:
+            idx = _make_indexer(Path(td), n_presets=1, render_workers=1)
+            for peak in [500] * 6 + [5000] + [500] * 13:
+                idx._note_worker_peak("serum2", peak * mb)
+            self.assertEqual(idx._worker_mem_estimate({"serum2"}), int(500 * mb * 1.15))
+            for _ in range(100):
+                idx._note_worker_peak("serum2", 400 * mb)
+            self.assertEqual(len(idx._worker_peaks["serum2"]), 64)
 
 
 class TestSpeedFromTheApp(unittest.TestCase):

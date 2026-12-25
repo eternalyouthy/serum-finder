@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
+import shutil
 import sys
 import time
 import unicodedata
@@ -282,12 +284,18 @@ class AppConfig:
         speed: str | None = None,
         available_bytes: int | None = None,
         worker_bytes: int | None = None,
+        extra_available_bytes: int = 0,
     ) -> RenderBudget:
-        """Parallel render workers for the chosen speed that fit in the memory free right now."""
+        """Parallel render workers for the chosen speed that fit in the memory free right now.
+
+        `extra_available_bytes`: memory the workers that already run hold (theirs to plan with)."""
+        avail = available_memory_bytes() if available_bytes is None else available_bytes
+        if avail is not None:
+            avail += max(0, int(extra_available_bytes))
         return plan_render_workers(
             speed or read_indexing_speed(),
             total_bytes=total_memory_bytes(),
-            avail_bytes=available_memory_bytes() if available_bytes is None else available_bytes,
+            avail_bytes=avail,
             worker_bytes=worker_bytes,
             override_workers=self.render_workers,
         )
@@ -350,6 +358,18 @@ def atomic_replace(src: Path, dst: Path, retries: int = 12, delay_sec: float = 0
             if attempt + 1 >= retries:
                 raise
             time.sleep(delay_sec)
+        except OSError as exc:
+            # Another drive / file system (/tmp on Linux): copy next to the target, replace from there
+            if exc.errno != errno.EXDEV and getattr(exc, "winerror", 0) != 17:
+                raise
+            near = dst.with_name(f"{dst.name}.{os.getpid()}.xdev")
+            try:
+                shutil.copyfile(src, near)
+                atomic_replace(near, dst, retries, delay_sec)
+            finally:
+                near.unlink(missing_ok=True)
+            Path(src).unlink(missing_ok=True)
+            return
 
 
 def _win32_known_documents_dir() -> Path | None:

@@ -171,7 +171,10 @@ Serum Finder for macOS
 TXT
 
 DMG_PATH="${OUT_DIR}/SerumFinderSetup-macOS.dmg"
-hdiutil create -volname "Serum Finder Setup" -srcfolder "${DMG_STAGE}" -ov -format UDZO "${DMG_PATH}"
+# hdiutil's own size estimate is sometimes too small ("No space left on device"): contents + 25 % + 50 MB
+DMG_MB=$(( $(du -sm "${DMG_STAGE}" | cut -f1) * 5 / 4 + 50 ))
+hdiutil create -volname "Serum Finder Setup" -srcfolder "${DMG_STAGE}" -size "${DMG_MB}m" -fs HFS+ \
+    -ov -format UDZO "${DMG_PATH}"
 
 echo "==> Done: ${DMG_PATH}"
 ls -lh "${DMG_PATH}"

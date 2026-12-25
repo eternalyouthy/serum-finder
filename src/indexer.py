@@ -5,10 +5,11 @@ from __future__ import annotations
 import argparse
 import collections
 import contextlib
+import dataclasses
 import gc
 import hashlib
-import itertools
 import json
+import math
 import os
 import queue
 import re
@@ -19,13 +20,14 @@ import sys
 import tempfile
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
 import numpy as np
 
 from config import (
+    DEFAULT_CONFIG_PATH,
     PROJECT_ROOT,
     RENDER_WORKER_MEM_BYTES,
     RENDER_WORKER_MEM_BYTES_BY_SYNTH,
@@ -38,7 +40,9 @@ from config import (
 )
 from src.duplicates import compute_preset_hashes, group_duplicates
 from src.embedder import ClapEmbedder, InvalidAudioError, load_and_preprocess_audio
-from src.features import ANCHOR_NOTES, FEATURE_DIM, FEATURE_VERSION, TIMBRE_DIM
+from src.index_eta import IndexEta
+from src.features import ANCHOR_NOTES, FEATURE_DIM, FEATURE_VERSION, RENDER_NOTES, TIMBRE_DIM
+from src.proc_priority import lower_process_priority, process_memory_bytes
 from src.timbre import TIMBRE_CLIP_SAMPLES, TimbreEmbedder
 
 SUPPORTED_EXTENSIONS = {".fxp", ".serumpreset"}
@@ -46,26 +50,96 @@ SUPPORTED_EXTENSIONS = {".fxp", ".serumpreset"}
 # (macOS worker routes the signal to _exit(N), see src/render_worker.py), Windows NTSTATUS.
 _CRASH_EXIT_NAMES = {
     4: "SIGILL",
+    5: "SIGTRAP",
     6: "SIGABRT",
     8: "SIGFPE",
     10: "SIGBUS",
     11: "SIGSEGV",
+    12: "SIGSYS",
     0xC0000005: "access violation",
     0xC000001D: "illegal instruction",
     0xC0000409: "stack buffer overrun",
     0xC00000FD: "stack overflow",
+    0xC0000035: "object name collision",
+    0xC0000374: "heap corruption",
+    0xC0000602: "fail fast",
 }
+# Exit codes that mean "too many of this synth at once on this PC", never a bad preset
+_WORKER_LIMIT_EXIT_CODES = {0xC0000035}
+_WORKER_LIMIT_META_KEY = "render_worker_limit"
+_SYNTH_NAMES = {"serum1": "Serum 1", "serum2": "Serum 2"}
+# A preset that timed out or crashed while other workers ran: failed for now, rendered once more
+# alone at the end of every run until that decides it.
+_RETRY_ALONE_ERROR_PREFIX = "Will be tried again alone: "
 _MID_RUN_EXPORT_INTERVAL_SEC = 30.0
+_MID_RUN_EXPORT_MAX_SEC = 300.0
+_EMBED_MIN_PRESETS = 32  # the background embedding starts at this many rendered presets ...
+_EMBED_MAX_WAIT_SEC = 20.0  # ... or after this time
+_MAX_RENDERED_BACKLOG = 1500  # ~1 MB of audio each waits on disk: past this, rendering waits
+_WORKERS_LOG_INTERVAL_SEC = 20.0
+# Set (in the DB) from the moment new presets are embedded until an export has published them
+_EXPORT_PENDING_META_KEY = "export_pending"
+# Seconds one preset takes in a render worker (start-up included), measured per synth on this PC and
+# kept for the time-left estimate. The defaults (16 threads, 9 / 3 workers) serve until the first chunks.
+_RENDER_SEC_META_KEY = "render_seconds_v1"
+_RENDER_SEC_DEFAULT = {"serum1": 5.5, "serum2": 6.5}
+_RENDER_SEC_WINDOW = 32
 _MAX_OOM_RETRIES = 3
 _OOM_BACKOFF_SEC = 3.0
-# Largest peak memory a render worker reported (bytes), kept so the next run starts sized by it.
-_WORKER_PEAK_META_KEY = "render_worker_peak_bytes"
+# Peak memory of recent render workers (bytes, JSON list per synth, one value per worker process),
+# kept so the next run starts sized by it. The old "render_worker_peak_bytes_*" keys held the
+# largest peak ever seen, measured with torch loaded in the workers: ignored.
+_WORKER_PEAK_META_KEY = "render_worker_peaks_v2"
+_WORKER_PEAK_WINDOW = 64
 _OUT_OF_MEMORY_HELP = (
     "Out of memory: the computer ran out of RAM while indexing. Close other programs "
     "(browser, DAW) and press Resume; indexing continues where it stopped. If it happens again, "
     'choose the "Half" indexing speed in Setup, set "render_workers": 2 in config.json or enlarge '
     "the Windows page file."
 )
+
+
+class _TooManyWorkersError(RuntimeError):
+    """The synth cannot run this many processes at once here."""
+
+
+class _HostStartError(RuntimeError):
+    """The synth's host did not start (twice in a row); no preset was tried."""
+
+
+class _ExportCancelled(Exception):
+    """Indexing was stopped while the search statistics were being worked out."""
+
+
+@dataclasses.dataclass
+class _RunState:
+    dirty: bool
+    last_export_t: float
+    export_interval: float = _MID_RUN_EXPORT_INTERVAL_SEC
+
+
+@dataclasses.dataclass
+class _Chunk:
+    synth: str
+    items: list[dict[str, Any]]
+    workers: int  # planned worker count when it started
+    cap_wave: int
+    limit_wave: int
+    started: float = dataclasses.field(default_factory=time.monotonic)
+
+
+class _LinkedStop:
+    """Set when the user stops the run or when the run itself has to end its workers."""
+
+    def __init__(self, outer: threading.Event | None) -> None:
+        self._outer = outer
+        self._own = threading.Event()
+
+    def set(self) -> None:
+        self._own.set()
+
+    def is_set(self) -> bool:
+        return self._own.is_set() or (self._outer is not None and self._outer.is_set())
 
 
 def _worker_exit_reason(code: int | None) -> str:
@@ -231,7 +305,22 @@ class PresetIndexer:
         self.db_path = self.config.index_dir / "presets.db"
         self._last_scan_stats: dict[str, int] = {"added": 0, "modified": 0, "removed": 0, "renamed": 0}
         self._worker_peak_lock = threading.Lock()
-        self._worker_peak_bytes: dict[str, int] = {}  # synth -> largest peak memory a render worker reported
+        self._worker_peaks: dict[str, collections.deque[int]] = {}  # synth -> peaks of its recent workers
+        self._saved_worker_peaks: dict[str, list[int]] = {}
+        self._live_workers: dict[int, tuple[str, int]] = {}  # batch thread -> (synth, worker pid)
+        self._running_workers = 1  # render workers running side by side right now
+        self._crashed_preset_ids: set[int] = set()  # got their one retry in a new worker in this run
+        self._started_synths: set[str] = set()
+        self.follow_config_path: Path | None = None  # config.json to re-read while a run is going
+        self._followed_stamp: tuple[int, int] | None = None
+        self._render_sec: dict[str, collections.deque[float]] = {}  # synth -> recent seconds per preset
+        self._planned_workers: dict[str, float] = {}  # synth -> average over the last minute or so
+        self._planned_t: dict[str, float] = {}
+        self._synth_counts: dict[str, tuple[int, int]] = {}  # synth -> (left, finished), from get_counts()
+        self._eta = IndexEta()
+        self._membership_cache: tuple[tuple[str, ...], dict[str, bool]] = ((), {})
+        self._counts_lock = threading.Lock()
+        self._counts_cache: tuple[float, float, dict[str, int]] | None = None  # (time, cost, counts)
         if self.read_only:
             self.embedder = embedder
             self.timbre = timbre
@@ -335,6 +424,8 @@ class PresetIndexer:
                         (str(FEATURE_VERSION),),
                     )
             conn.execute("CREATE INDEX IF NOT EXISTS idx_presets_status ON presets(status)")
+            # get_counts() reads only these columns: without this it walks past every embedding blob
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_presets_counts ON presets(status, synth, preset_path)")
             conn.commit()
 
     def _ensure_feature_version(
@@ -435,14 +526,29 @@ class PresetIndexer:
         try:
             with self._connect_readonly() as conn:
                 if active_only:
-                    rows = conn.execute("SELECT preset_path, status FROM presets").fetchall()
-                    for row in rows:
-                        if not self._in_library_prefixes(str(row["preset_path"]), prefixes):
+                    rows = conn.execute("SELECT preset_path, status, synth FROM presets").fetchall()
+                    known = self._membership_cache
+                    if known[0] != tuple(prefixes):
+                        known = (tuple(prefixes), {})
+                        self._membership_cache = known
+                    member = known[1]
+                    # Presets of a synth that is not installed cannot be indexed: not counted as waiting
+                    # (unless no synth is set at all: then the user should see what is there)
+                    missing = {s for s in _SYNTH_NAMES if not self._synth_available(s)}
+                    if len(missing) == len(_SYNTH_NAMES):
+                        missing = set()
+                    by_synth: dict[str, list[int]] = {}
+                    for path, st, synth in rows:
+                        inside = member.get(path)
+                        if inside is None:
+                            inside = member[path] = self._in_library_prefixes(str(path), prefixes)
+                        if not inside or (st == "pending" and synth in missing):
                             continue
-                        st = str(row["status"])
                         counts["total"] += 1
                         if st in counts:
                             counts[st] += 1
+                            by_synth.setdefault(synth, [0, 0])[0 if st == "pending" else 1] += 1
+                    self._synth_counts = {synth: (left, done) for synth, (left, done) in by_synth.items()}
                 else:
                     rows = conn.execute(
                         "SELECT status, COUNT(*) AS cnt FROM presets GROUP BY status"
@@ -456,6 +562,18 @@ class PresetIndexer:
         except sqlite3.OperationalError:
             return {"total": 0, "pending": 0, "rendered": 0, "indexed": 0, "failed": 0}
         return counts
+
+    def _progress_counts(self) -> dict[str, int]:
+        """get_counts() for progress lines: may be a moment old, costs at most ~5 % of the time."""
+        with self._counts_lock:
+            now = time.monotonic()
+            cached = self._counts_cache
+            if cached is not None and now - cached[0] < 20.0 * cached[1]:
+                return dict(cached[2])
+            counts = self.get_counts()
+            done = time.monotonic()
+            self._counts_cache = (done, done - now, counts)
+            return dict(counts)
 
     def scan_libraries(self) -> int:
         """Scan configured libraries: add new presets, detect edits/renames, and prune deleted files."""
@@ -738,12 +856,7 @@ class PresetIndexer:
     ) -> None:
         plugin_path = self._plugin_for_synth(synth_kind)
         if plugin_path is None or not plugin_path.exists():
-            msg = f"Plugin not configured or missing for {synth_kind}: {plugin_path}"
-            for item in items:
-                self._update_row(item["id"], "failed", error=msg)
-            if progress_cb:
-                progress_cb({**self.get_counts(), "log": msg})
-            return
+            raise _HostStartError(f"plugin not found: {plugin_path}")
 
         idx = 0
         init_failures = 0
@@ -753,14 +866,7 @@ class PresetIndexer:
                 break
             if init_failures >= 2:
                 # The host failed to start twice in a row: it will not start for the rest either
-                reason = f" ({last_init_error})" if last_init_error else ""
-                err_msg = f"Host initialization failed twice for {synth_kind}{reason}; skipped the rest of this batch"
-                for rem in items[idx:]:
-                    self._update_row(rem["id"], "failed", error=err_msg)
-                idx = len(items)
-                if progress_cb:
-                    progress_cb({**self.get_counts(), "log": err_msg})
-                break
+                raise _HostStartError(last_init_error or "failed twice")
 
             sub_items = items[idx:]
             job = {
@@ -830,6 +936,8 @@ class PresetIndexer:
 
             ready = False
             processed_in_worker = 0
+            worker_peak = 0
+            peers = self._running_workers
             try:
                 while idx < len(items):
                     if stop_event is not None and stop_event.is_set():
@@ -869,7 +977,12 @@ class PresetIndexer:
                         else:
                             cur_item = items[idx]
                             err_msg = f"Render timed out (>{timeout_sec:.0f}s): {Path(cur_item['preset_path']).name}"
-                            self._update_row(cur_item["id"], "failed", error=err_msg)
+                            peers = max(peers, self._running_workers)
+                            if peers > 1:  # the PC may have been too busy
+                                self._defer_preset(cur_item["id"], err_msg)
+                                err_msg += f" while {peers} workers ran; it is tried again alone at the end"
+                            else:
+                                self._update_row(cur_item["id"], "failed", error=err_msg)
                             if progress_cb:
                                 progress_cb({**self.get_counts(), "log": err_msg})
                             idx += 1
@@ -885,6 +998,9 @@ class PresetIndexer:
                             code = proc.wait()
                         stderr_t.join(timeout=1.0)
                         detail = f": {stderr_tail[-1]}" if stderr_tail else ""
+                        peers = max(peers, self._running_workers)
+                        if peers > 1 and (int(code) & 0xFFFFFFFF) in _WORKER_LIMIT_EXIT_CODES:
+                            raise _TooManyWorkersError(f"worker exit code 0x{int(code) & 0xFFFFFFFF:08X}")
                         if not ready:
                             init_failures += 1
                             last_init_error = (
@@ -900,10 +1016,19 @@ class PresetIndexer:
                                 f"Worker exited (code {code}){_worker_exit_reason(code)} on "
                                 f"{Path(cur_item['preset_path']).name}{detail}"
                             )
-                            self._update_row(cur_item["id"], "failed", error=err_msg)
+                            if int(cur_item["id"]) not in self._crashed_preset_ids:
+                                # Random crashes happen: one more try, first in the next worker
+                                self._crashed_preset_ids.add(int(cur_item["id"]))
+                                err_msg += "; retrying it in a new worker"
+                            elif peers > 1:
+                                self._defer_preset(cur_item["id"], err_msg)
+                                err_msg += f" while {peers} workers ran; it is tried again alone at the end"
+                                idx += 1
+                            else:
+                                self._update_row(cur_item["id"], "failed", error=err_msg)
+                                idx += 1
                             if progress_cb:
                                 progress_cb({**self.get_counts(), "log": err_msg})
-                            idx += 1
                         break
 
                     raw_line = raw_line.strip()
@@ -915,22 +1040,22 @@ class PresetIndexer:
                         continue
 
                     ev = msg.get("event")
+                    if ev == "start":
+                        with self._worker_peak_lock:
+                            self._live_workers[threading.get_ident()] = (synth_kind, int(msg.get("pid") or 0))
+                        continue
                     if ev == "ready":
                         ready = True
+                        self._started_synths.add(synth_kind)
                         init_failures = 0
                         last_init_error = ""
                         stderr_tail.clear()
                         continue
                     if ev == "init_error":
-                        err_msg = f"Host init error ({synth_kind}): {msg.get('error')}"
-                        for rem in items[idx:]:
-                            self._update_row(rem["id"], "failed", error=err_msg)
-                        idx = len(items)
-                        if progress_cb:
-                            progress_cb({**self.get_counts(), "log": err_msg})
-                        break
+                        raise _HostStartError(str(msg.get("error") or "unknown error"))
                     if ev == "item":
-                        self._note_worker_peak(synth_kind, msg.get("peak_mem"))
+                        worker_peak = max(worker_peak, int(msg.get("peak_mem") or 0))
+                        peers = self._running_workers
                         cur_item = items[idx]
                         st = msg.get("status", "failed")
                         if st == "rendered":
@@ -954,8 +1079,11 @@ class PresetIndexer:
                             log_line = f"[{synth_kind}] {st}: {name}" + (
                                 f" ({msg.get('error')})" if st == "failed" else ""
                             )
-                            progress_cb({**self.get_counts(), "current_preset": name, "log": log_line})
+                            progress_cb({**self._progress_counts(), "current_preset": name, "log": log_line})
             finally:
+                self._note_worker_peak(synth_kind, worker_peak)  # one value per worker process
+                with self._worker_peak_lock:
+                    self._live_workers.pop(threading.get_ident(), None)
                 try:
                     if proc.poll() is None:
                         proc.kill()
@@ -1152,6 +1280,10 @@ class PresetIndexer:
                             int(r["id"]),
                         ),
                     )
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                    (_EXPORT_PENDING_META_KEY, str(time.time_ns())),
+                )
                 conn.commit()
             for _r, _fps, _clips, _notes, feat_path, _cv, _te in per_item_embs:
                 feat_path.unlink(missing_ok=True)
@@ -1161,7 +1293,7 @@ class PresetIndexer:
                 last_name = str(per_item_embs[-1][0]["preset_name"])
                 progress_cb(
                     {
-                        **self.get_counts(),
+                        **self._progress_counts(),
                         "current_preset": f"Embedded {last_name}",
                         "log": f"Embedded batch {start + 1}..{start + len(ready)} / {len(rows)}",
                     }
@@ -1214,7 +1346,7 @@ class PresetIndexer:
         return out
 
     def _note_worker_peak(self, synth_kind: str, value: Any) -> None:
-        """Remember the largest peak memory a render worker of this synth reported (bytes)."""
+        """Remember the peak memory (bytes) of one render worker process of this synth."""
         try:
             peak = int(value or 0)
         except (TypeError, ValueError):
@@ -1222,38 +1354,92 @@ class PresetIndexer:
         if peak <= 0:
             return
         with self._worker_peak_lock:
-            if peak > self._worker_peak_bytes.get(synth_kind, 0):
-                self._worker_peak_bytes[synth_kind] = peak
+            self._worker_peaks.setdefault(synth_kind, collections.deque(maxlen=_WORKER_PEAK_WINDOW)).append(peak)
 
     def _worker_mem_estimate(self, synths: set[str]) -> int:
-        """Bytes to budget per render worker of these synths: measured peak + 15%, else the default."""
+        """Bytes to budget per render worker of these synths: recent peaks + 15%, else the default.
+
+        The 90th percentile of the recent workers (the largest while there are fewer than 10), so
+        one heavy preset does not cut the worker count for the rest of the library.
+        """
         out = 0
         with self._worker_peak_lock:
             for synth_kind in synths or {"serum1"}:
-                peak = self._worker_peak_bytes.get(synth_kind, 0)
-                default = RENDER_WORKER_MEM_BYTES_BY_SYNTH.get(synth_kind, RENDER_WORKER_MEM_BYTES)
-                out = max(out, int(peak * 1.15) if peak > 0 else default)
+                peaks = sorted(self._worker_peaks.get(synth_kind, ()))
+                if not peaks:
+                    est = RENDER_WORKER_MEM_BYTES_BY_SYNTH.get(synth_kind, RENDER_WORKER_MEM_BYTES)
+                else:
+                    rank = len(peaks) if len(peaks) < 10 else -(-len(peaks) * 9 // 10)
+                    est = int(peaks[rank - 1] * 1.15)
+                out = max(out, est)
         return out
 
-    def _load_worker_peaks(self) -> dict[str, int]:
-        for synth_kind in ("serum1", "serum2"):
+    def _load_worker_peaks(self) -> None:
+        for synth_kind in _SYNTH_NAMES:
             try:
-                self._note_worker_peak(synth_kind, self._get_meta(f"{_WORKER_PEAK_META_KEY}_{synth_kind}"))
+                saved = json.loads(self._get_meta(f"{_WORKER_PEAK_META_KEY}_{synth_kind}") or "[]")
             except Exception:
-                pass
-        with self._worker_peak_lock:
-            return dict(self._worker_peak_bytes)
+                continue
+            with self._worker_peak_lock:
+                if self._worker_peaks.get(synth_kind) or not isinstance(saved, list):
+                    continue
+            for value in saved:
+                self._note_worker_peak(synth_kind, value)
 
-    def _save_worker_peaks(self, saved: dict[str, int]) -> dict[str, int]:
+    def _save_worker_peaks(self) -> None:
         with self._worker_peak_lock:
-            now = dict(self._worker_peak_bytes)
-        for synth_kind, peak in now.items():
-            if peak > saved.get(synth_kind, 0):
+            now = {synth_kind: list(peaks) for synth_kind, peaks in self._worker_peaks.items()}
+        for synth_kind, peaks in now.items():
+            if peaks != self._saved_worker_peaks.get(synth_kind):
                 try:
-                    self._set_meta(f"{_WORKER_PEAK_META_KEY}_{synth_kind}", str(peak))
+                    self._set_meta(f"{_WORKER_PEAK_META_KEY}_{synth_kind}", json.dumps(peaks))
+                    self._saved_worker_peaks[synth_kind] = peaks
                 except Exception:
                     pass
-        return now
+
+    def _plan_workers(self, synth_kind: str, workers: int) -> None:
+        """Workers for the time-left estimate: averaged, because the free memory they are sized by
+        jumps from one second to the next (a browser, the embedding)."""
+        now = time.monotonic()
+        before = self._planned_workers.get(synth_kind)
+        if before is None:
+            self._planned_workers[synth_kind] = float(workers)
+        else:
+            gain = 1.0 - math.exp((self._planned_t[synth_kind] - now) / 60.0)
+            self._planned_workers[synth_kind] = before + gain * (workers - before)
+        self._planned_t[synth_kind] = now
+
+    def _note_render_seconds(self, synth_kind: str, seconds: float) -> None:
+        if math.isfinite(seconds) and seconds > 0.0:
+            self._render_sec.setdefault(synth_kind, collections.deque(maxlen=_RENDER_SEC_WINDOW)).append(seconds)
+
+    def _load_render_seconds(self) -> None:
+        for synth_kind in _SYNTH_NAMES:
+            try:
+                saved = json.loads(self._get_meta(f"{_RENDER_SEC_META_KEY}_{synth_kind}") or "[]")
+                if not self._render_sec.get(synth_kind) and isinstance(saved, list):
+                    for value in saved:
+                        self._note_render_seconds(synth_kind, float(value))
+            except (TypeError, ValueError):
+                pass
+
+    def _save_render_seconds(self) -> None:
+        for synth_kind, values in self._render_sec.items():
+            self._set_meta(f"{_RENDER_SEC_META_KEY}_{synth_kind}", json.dumps([round(v, 3) for v in values]))
+
+    def _with_time_left(self, info: dict[str, Any]) -> dict[str, Any]:
+        """Adds the time left (Setup shows it) and what it is made of (server.py keeps its own clock)."""
+        if "pending" not in info or not self._planned_workers:
+            return info
+        work: dict[str, list[float]] = {}
+        measured = True
+        for synth_kind, (left, done) in dict(self._synth_counts).items():
+            times = sorted(self._render_sec.get(synth_kind, ()))
+            seconds = times[len(times) // 2] if times else _RENDER_SEC_DEFAULT.get(synth_kind, 5.0)
+            measured = measured and (bool(times) or left == 0)
+            work[synth_kind] = [left, done, round(seconds, 3), round(self._planned_workers.get(synth_kind, 1.0), 2)]
+        self._eta.update(work, measured)
+        return {**info, "eta_work": work, "eta_measured": measured, "eta_seconds": self._eta.eta_seconds()}
 
     def _get_meta(self, key: str) -> str | None:
         with self._connect() as conn:
@@ -1275,8 +1461,10 @@ class PresetIndexer:
         group_ids: list[int],
         compute_full: bool,
         progress_cb: Callable[[dict[str, Any]], None] | None,
+        anchor_keys: Callable[[], list[tuple[str, int]]] | None = None,
+        stop_event: Any = None,
     ) -> tuple[np.ndarray, str | None]:
-        """hub_mean for this export + its signature (None when the zeros fallback is written).
+        """hub_mean for this export + its signature (None when it is not a full, current pass).
 
         Reuses the saved hub_mean.npy when nothing it depends on changed. Computes it when
         `compute_full` or the index is small; never lets a MemoryError end the export.
@@ -1297,7 +1485,7 @@ class PresetIndexer:
             except (OSError, ValueError, EOFError):
                 pass
         if not compute_full and n_anc > _HUB_MIDRUN_MAX_ANCHORS:
-            return zeros, None
+            return (self._carry_hub_mean(anchor_keys()) if anchor_keys is not None else zeros), None
 
         report: Callable[[int, int], None] | None = None
         if progress_cb is not None and n_anc > _HUB_MIDRUN_MAX_ANCHORS:
@@ -1305,6 +1493,8 @@ class PresetIndexer:
             last_pct = [-1]
 
             def report(done: int, total: int) -> None:
+                if stop_event is not None and stop_event.is_set():
+                    raise _ExportCancelled()
                 pct = done * 100 // max(1, total)
                 if pct >= last_pct[0] + 5 or done >= total:
                     last_pct[0] = pct
@@ -1331,16 +1521,41 @@ class PresetIndexer:
         print(f"[indexer] {_HUB_LOW_MEMORY_NOTE}", file=sys.stderr, flush=True)
         return zeros, None
 
+    def _carry_hub_mean(self, keys: list[tuple[str, int]]) -> np.ndarray:
+        """The search statistics on disk, carried over to the presets of this quick export.
+
+        Unchanged presets keep their value; new ones get the average, which changes nothing for
+        them. Zeros (statistics off) only while no full pass was ever finished.
+        """
+        zeros = np.zeros(len(keys), dtype=np.float32)
+        try:
+            old = np.load(str(self.config.index_dir / "hub_mean.npy")).astype(np.float32).ravel()
+            if not np.any(old) or not np.isfinite(old).all():
+                return zeros
+            meta = json.loads((self.config.index_dir / "metadata.json").read_text(encoding="utf-8"))
+            a2p, slots = meta["anchor_to_preset"], meta["anchor_slots"]
+            if len(a2p) != old.size or len(slots) != old.size:
+                return zeros
+            paths = [str(p["preset_path"]) for p in meta["presets"]]
+            known = {(paths[p], int(slot)): float(v) for p, slot, v in zip(a2p, slots, old)}
+        except (OSError, ValueError, KeyError, IndexError, TypeError):
+            return zeros
+        avg = float(np.mean(old))
+        return np.asarray([known.get(k, avg) for k in keys], dtype=np.float32)
+
     def export_index(
         self,
         compute_hub_stats: bool = True,
         progress_cb: Callable[[dict[str, Any]], None] | None = None,
+        stop_event: Any = None,
     ) -> int:
         """Atomically export timbre.npy + fingerprints.npy + clap.npy + hub_mean.npy + metadata.json.
 
-        compute_hub_stats=False (mid-run exports): the CSLS hub_mean is only computed while it is
-        cheap (<= _HUB_MIDRUN_MAX_ANCHORS) or reused when unchanged; otherwise zeros (CSLS off).
+        compute_hub_stats=False (quick exports): the CSLS hub_mean is only computed while it is
+        cheap (<= _HUB_MIDRUN_MAX_ANCHORS) or reused when unchanged; otherwise the last values are
+        carried over. Raises _ExportCancelled when `stop_event` is set during the full pass.
         """
+        export_mark = self._get_meta(_EXPORT_PENDING_META_KEY)
         with self._connect() as conn:
             row_ver = conn.execute("SELECT value FROM meta WHERE key = 'feature_version'").fetchone()
             if row_ver is not None and int(row_ver["value"]) != FEATURE_VERSION:
@@ -1365,6 +1580,7 @@ class PresetIndexer:
         anchor_to_preset: list[int] = []
         anchor_slots: list[int] = []
         fp_chunks: list[np.ndarray] = []
+        fp_slots: list[list[int]] = []
         timbre_chunks: list[np.ndarray] = []
         clap_vecs: list[np.ndarray] = []
         hashes: list[tuple[str, str]] = []
@@ -1436,6 +1652,7 @@ class PresetIndexer:
             )
             hashes.append((file_hash, content_hash))
             fp_chunks.append(fps)
+            fp_slots.append(preset_slots)
             timbre_chunks.append(t_embs)
             clap_vecs.append(clap)
             anchor_to_preset.extend([preset_idx] * n_anc)
@@ -1449,7 +1666,13 @@ class PresetIndexer:
                 )
                 conn.commit()
 
-        group_ids, duplicate_groups = group_duplicates(hashes, fp_chunks, expected_anchors=len(ANCHOR_NOTES))
+        group_ids, duplicate_groups = group_duplicates(
+            hashes,
+            fp_chunks,
+            expected_anchors=len(ANCHOR_NOTES),
+            fp_slots=fp_slots,
+            reduced_slots=tuple(note_to_slot[n] for n in RENDER_NOTES),
+        )
         for item, gid in zip(presets_meta, group_ids):
             item["group_id"] = int(gid)
 
@@ -1459,7 +1682,15 @@ class PresetIndexer:
         )
         clap_mat = np.vstack(clap_vecs).astype(np.float32) if clap_vecs else np.zeros((0, 512), dtype=np.float32)
         hub_mean, hub_sig = self._hub_stats_for_export(
-            timbre_mat, anchor_to_preset, list(group_ids), compute_hub_stats, progress_cb
+            timbre_mat,
+            anchor_to_preset,
+            list(group_ids),
+            compute_hub_stats,
+            progress_cb,
+            anchor_keys=lambda: [
+                (presets_meta[p]["preset_path"], int(slot)) for p, slot in zip(anchor_to_preset, anchor_slots)
+            ],
+            stop_event=stop_event,
         )
         # The signature names the hub_mean.npy on disk: drop it before the files change and set it
         # only after they are in place, so a crash in between just means one more recompute.
@@ -1501,8 +1732,417 @@ class PresetIndexer:
             raise
         if hub_sig is not None:
             self._set_meta(_HUB_META_KEY, hub_sig)
+        if export_mark is not None:
+            with self._connect() as conn:  # unless more presets were embedded meanwhile
+                conn.execute(
+                    "DELETE FROM meta WHERE key = ? AND value = ?", (_EXPORT_PENDING_META_KEY, export_mark)
+                )
         (idx / "embeddings.npy").unlink(missing_ok=True)  # pre-v2 index file
         return len(presets_meta)
+
+    # ------------------------------------------------------------------ render queue
+
+    def _synth_available(self, synth_kind: str) -> bool:
+        plugin = self._plugin_for_synth(synth_kind)
+        return plugin is not None and plugin.exists()
+
+    def _build_queue(
+        self,
+        skip_ids: set[int],
+        limit: int | None,
+        progress_cb: Callable[[dict[str, Any]], None] | None,
+    ) -> "collections.deque[tuple[str, list[dict[str, Any]]]]":
+        """Chunks of every pending preset in an enabled library whose synth is installed."""
+        prefixes = self._active_library_prefixes()
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, preset_path, synth FROM presets WHERE status = 'pending' ORDER BY synth ASC, id ASC"
+            ).fetchall()
+        by_synth: dict[str, list[dict[str, Any]]] = {"serum1": [], "serum2": []}
+        for r in rows:
+            if int(r["id"]) in skip_ids or not self._in_library_prefixes(str(r["preset_path"]), prefixes):
+                continue
+            p_path = Path(str(r["preset_path"]))
+            by_synth.setdefault(str(r["synth"]), []).append(
+                {
+                    "id": int(r["id"]),
+                    "preset_path": str(r["preset_path"]),
+                    "output_wav": str(_preview_path_for(self.config.cache_dir, p_path)),
+                    "output_low_wav": str(_preview_low_path_for(self.config.cache_dir, p_path)),
+                }
+            )
+        # A synth that is not installed is one log line per run, not one failed preset per file
+        for synth_kind, items in by_synth.items():
+            if items and not self._synth_available(synth_kind):
+                name = _SYNTH_NAMES.get(synth_kind, synth_kind)
+                if progress_cb:
+                    progress_cb(
+                        {**self.get_counts(), "log": f"Skipped: {len(items)} {name} presets, {name} not installed."}
+                    )
+                items.clear()
+        left = int(limit) if limit is not None and limit > 0 else None
+        size = max(1, int(self.config.batch_size_per_worker))
+        queue: collections.deque[tuple[str, list[dict[str, Any]]]] = collections.deque()
+        for synth_kind, items in by_synth.items():
+            if left is not None:
+                items = items[:left]
+                left -= len(items)
+            queue.extend((synth_kind, items[s : s + size]) for s in range(0, len(items), size))
+        return queue
+
+    def _requeue_missing_plugin_failures(self) -> None:
+        """Older versions failed every preset of a synth that was not installed."""
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE presets SET status = 'pending', error = '' "
+                "WHERE status = 'failed' AND error LIKE 'Plugin not configured or missing%'"
+            )
+            conn.commit()
+
+    def _config_signature(self) -> tuple[Any, ...]:
+        cfg = self.config
+        libs = tuple((lib.name, norm_path_key(str(lib.path)), bool(lib.enabled)) for lib in cfg.preset_libraries)
+        return (libs, str(cfg.serum1_plugin_path or ""), str(cfg.serum2_plugin_path or ""))
+
+    def _follow_config(self) -> bool:
+        """Take over folders and plugin paths changed in config.json while this run is going.
+
+        True when they changed. An unreadable file keeps the current ones, never "no folders".
+        """
+        path = self.follow_config_path
+        if path is None:
+            return False
+        try:
+            st = path.stat()
+            stamp = (st.st_mtime_ns, st.st_size)
+            if stamp == self._followed_stamp:
+                return False
+            if not isinstance(json.loads(path.read_text(encoding="utf-8-sig")), dict):
+                return False
+            fresh = load_config(path)
+        except (OSError, ValueError):
+            return False
+        first = self._followed_stamp is None
+        self._followed_stamp = stamp
+        before = self._config_signature()
+        self.config = dataclasses.replace(
+            self.config,
+            preset_libraries=fresh.preset_libraries,
+            serum1_plugin_path=fresh.serum1_plugin_path,
+            serum2_plugin_path=fresh.serum2_plugin_path,
+            render_workers=fresh.render_workers,
+        )
+        return not first and self._config_signature() != before
+
+    def _live_worker_bytes(self) -> int:
+        """RAM the running workers hold now (each at most its estimate): it is theirs to plan with."""
+        if sys.platform == "darwin":
+            return 0  # the free memory there is a fixed half of RAM, whatever the workers take
+        with self._worker_peak_lock:
+            live = list(self._live_workers.values())
+        return sum(min(process_memory_bytes(pid), self._worker_mem_estimate({synth})) for synth, pid in live)
+
+    def _load_worker_limits(self, speed: str) -> dict[str, int]:
+        """Workers a synth could run at once on this PC at this speed (after 0xC0000035)."""
+        out: dict[str, int] = {}
+        for synth_kind in _SYNTH_NAMES:
+            try:
+                raw = json.loads(self._get_meta(f"{_WORKER_LIMIT_META_KEY}_{synth_kind}") or "{}")
+                if int(raw.get(speed, 0)) >= 2:
+                    out[synth_kind] = int(raw[speed])
+            except (TypeError, ValueError, AttributeError):
+                pass
+        return out
+
+    def _save_worker_limit(self, synth_kind: str, speed: str, limit: int) -> None:
+        if limit < 2:
+            return  # one bad preset must not pin every later run to one worker
+        key = f"{_WORKER_LIMIT_META_KEY}_{synth_kind}"
+        try:
+            raw = json.loads(self._get_meta(key) or "{}")
+        except ValueError:
+            raw = {}
+        raw = raw if isinstance(raw, dict) else {}
+        raw[speed] = int(limit)
+        self._set_meta(key, json.dumps(raw))
+
+    def _embed_and_publish(
+        self,
+        state: _RunState,
+        stop_event: Any,
+        progress_cb: Callable[[dict[str, Any]], None] | None,
+    ) -> None:
+        """Background step beside the render workers: embed what is rendered, export now and then."""
+        if self._embed_rendered_oom_safe(stop_event, progress_cb) > 0:
+            state.dirty = True
+        if not state.dirty or (stop_event is not None and stop_event.is_set()):
+            return
+        missing = not (self.config.index_dir / "metadata.json").is_file()
+        if not missing and time.monotonic() - state.last_export_t < state.export_interval:
+            return
+        t0 = time.monotonic()
+        try:
+            self.export_index(compute_hub_stats=False)
+            state.dirty = False
+        except MemoryError:
+            gc.collect()  # the presets are in the DB; a later export publishes them
+        state.last_export_t = time.monotonic()
+        # A big index takes seconds to write and to load again: at most ~10 % of the time
+        state.export_interval = min(
+            _MID_RUN_EXPORT_MAX_SEC, max(_MID_RUN_EXPORT_INTERVAL_SEC, 10.0 * (state.last_export_t - t0))
+        )
+
+    def _render_all(
+        self,
+        state: _RunState,
+        limit: int | None,
+        stop_event: threading.Event | None,
+        progress_cb: Callable[[dict[str, Any]], None] | None,
+    ) -> None:
+        """Render every pending preset with a continuous pool of workers.
+
+        A finished chunk is replaced at once: no worker waits for the slowest chunk, the embedding
+        or the index export, which run in a background thread. Before every start the speed, the
+        folders and the memory budget are read again.
+        """
+        abort = _LinkedStop(stop_event)
+        queue = self._build_queue(set(), limit, progress_cb)
+        running: dict[Future[None], _Chunk] = {}
+        embed_fut: Future[None] | None = None
+        last_embed_t = time.monotonic()
+        rendered_since_embed = 0
+        worker_cap = 1 << 16  # lowered only after an out-of-memory error
+        cap_wave = 0  # chunks started before the last cut do not cut again
+        consecutive_oom = 0
+        limits: dict[str, int] = {}
+        limit_wave: dict[str, int] = {}
+        start_failures: dict[str, int] = {}
+        logged: tuple[str | None, int] = (None, 0)
+        logged_t = 0.0
+        force_log = False
+        self._load_worker_peaks()
+        self._load_render_seconds()
+        seconds_saved_t = time.monotonic()
+
+        def lower_cap(chunk_workers: int, what: str) -> None:
+            nonlocal worker_cap, cap_wave, force_log
+            worker_cap = max(1, chunk_workers // 2)
+            cap_wave += 1
+            force_log = True
+            self._recover_from_oom(progress_cb, f"{what} with {chunk_workers} workers; retrying with {worker_cap}")
+
+        pool = ThreadPoolExecutor(max_workers=256, thread_name_prefix="SerumFinderRender")
+        embed_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="SerumFinderEmbed")
+        try:
+            while True:
+                stopping = abort.is_set()
+                if not stopping and self._follow_config():
+                    if progress_cb:
+                        progress_cb({**self.get_counts(), "log": "Folders or plugins changed: updating the queue."})
+                    self.scan_libraries()
+                    state.dirty = True
+                    start_failures.clear()
+                    busy = {int(it["id"]) for c in running.values() for it in c.items}
+                    queue = self._build_queue(busy, None if limit is None else sum(len(i) for _s, i in queue), progress_cb)
+
+                if embed_fut is not None and embed_fut.done():
+                    done_fut, embed_fut = embed_fut, None
+                    last_embed_t = time.monotonic()
+                    try:
+                        done_fut.result()
+                    except MemoryError:
+                        consecutive_oom += 1
+                        if consecutive_oom > _MAX_OOM_RETRIES:
+                            raise
+                        # Rendered rows stay 'rendered' and are embedded by the next pass
+                        lower_cap(max(1, logged[1]), "embedding")
+                        rendered_since_embed = max(rendered_since_embed, 1)
+
+                if not stopping and embed_fut is None and rendered_since_embed > 0 and (
+                    rendered_since_embed >= _EMBED_MIN_PRESETS
+                    or time.monotonic() - last_embed_t >= _EMBED_MAX_WAIT_SEC
+                ):
+                    rendered_since_embed = 0
+                    embed_fut = embed_pool.submit(self._embed_and_publish, state, abort, progress_cb)
+
+                if queue and not stopping:
+                    speed = read_indexing_speed()
+                    if speed != logged[0]:
+                        worker_cap = 1 << 16  # a new choice starts without the old out-of-memory cap
+                        limits = self._load_worker_limits(speed)
+                    synth = queue[0][0]
+                    # Sized by the synths that run next to each other, not by what comes much later
+                    per_worker = self._worker_mem_estimate({synth} | {c.synth for c in running.values()})
+                    budget = self.config.render_budget(
+                        speed=speed, worker_bytes=per_worker, extra_available_bytes=self._live_worker_bytes()
+                    )
+                    workers = max(1, min(worker_cap, budget.workers, limits.get(synth, 1 << 16)))
+                    self._plan_workers(synth, workers)
+                    for other in {c[0] for c in queue} - {synth}:
+                        plan = self.config.render_budget(
+                            speed=speed,
+                            worker_bytes=self._worker_mem_estimate({other}),
+                            extra_available_bytes=self._live_worker_bytes(),
+                        )
+                        self._plan_workers(other, max(1, min(worker_cap, plan.workers, limits.get(other, 1 << 16))))
+                    now = time.monotonic()
+                    if speed != logged[0] or force_log or (
+                        workers != logged[1] and now - logged_t >= _WORKERS_LOG_INTERVAL_SEC
+                    ):
+                        if progress_cb:
+                            note = ""
+                            if limits.get(synth, 1 << 16) <= workers < min(worker_cap, budget.workers):
+                                note = f" ({_SYNTH_NAMES[synth]} fails with more at once on this PC)"
+                            progress_cb(
+                                {
+                                    **self.get_counts(),
+                                    "speed": speed,
+                                    "workers": workers,
+                                    "log": f"{budget.describe(workers)}{note}{_free_memory_note()}...",
+                                }
+                            )
+                        logged, logged_t, force_log = (speed, workers), now, False
+                    backlog_full = embed_fut is not None and self._rendered_backlog() >= _MAX_RENDERED_BACKLOG
+                    while queue and queue[0][0] == synth and len(running) < workers and not backlog_full:
+                        _synth, items = queue.popleft()
+                        chunk = _Chunk(synth, items, workers, cap_wave, limit_wave.get(synth, 0))
+                        self._running_workers = len(running) + 1
+                        running[pool.submit(self._run_render_batch, synth, items, abort, progress_cb)] = chunk
+
+                if not running and (stopping or not queue):
+                    if embed_fut is None:
+                        break
+                    wait([embed_fut])
+                    continue
+
+                waiting: list[Future[None]] = list(running)
+                if embed_fut is not None:
+                    waiting.append(embed_fut)
+                wait(waiting, timeout=1.0, return_when=FIRST_COMPLETED)
+
+                for fut in [f for f in running if f.done()]:
+                    chunk = running.pop(fut)
+                    self._running_workers = max(1, len(running))
+                    rendered_since_embed += len(chunk.items)
+                    synth = chunk.synth
+                    name = _SYNTH_NAMES.get(synth, synth)
+                    try:
+                        fut.result()
+                    except MemoryError:
+                        if chunk.cap_wave == cap_wave:
+                            consecutive_oom += 1
+                            if chunk.workers <= 1 and consecutive_oom > _MAX_OOM_RETRIES:
+                                raise
+                            lower_cap(chunk.workers, "rendering")
+                    except _TooManyWorkersError as exc:
+                        if chunk.limit_wave == limit_wave.get(synth, 0):
+                            new_limit = max(1, chunk.workers // 2)
+                            limits[synth] = new_limit
+                            limit_wave[synth] = chunk.limit_wave + 1
+                            self._save_worker_limit(synth, str(logged[0]), new_limit)
+                            force_log = True
+                            if progress_cb:
+                                progress_cb(
+                                    {
+                                        **self.get_counts(),
+                                        "log": (
+                                            f"{name} could not run {chunk.workers} workers at once on this PC "
+                                            f"({exc}); retrying with {new_limit}. No preset was marked failed for it."
+                                        ),
+                                    }
+                                )
+                    except _HostStartError as exc:
+                        start_failures[synth] = start_failures.get(synth, 0) + 1
+                        allowed = 10 if synth in self._started_synths else 3
+                        if start_failures[synth] > allowed:
+                            continue  # already left out
+                        if start_failures[synth] == allowed:
+                            left = sum(len(i) for s, i in queue if s == synth) + len(chunk.items)
+                            queue = collections.deque(c for c in queue if c[0] != synth)
+                            if progress_cb:
+                                progress_cb(
+                                    {
+                                        **self.get_counts(),
+                                        "log": f"{name} does not start ({exc}): left out of this run, "
+                                        f"{left} presets stay pending.",
+                                    }
+                                )
+                            continue
+                    else:
+                        start_failures[synth] = 0
+                        if not stopping and (
+                            len(chunk.items) >= int(self.config.batch_size_per_worker) or synth not in self._render_sec
+                        ):
+                            self._note_render_seconds(synth, (time.monotonic() - chunk.started) / len(chunk.items))
+                        if chunk.cap_wave == cap_wave:
+                            consecutive_oom = 0
+                        continue
+                    # Put back whatever this chunk did not get to, so nothing is skipped in this run
+                    queue.extendleft(reversed(self._still_pending_chunks([(synth, chunk.items)])))
+                self._save_worker_peaks()
+                if time.monotonic() - seconds_saved_t > 30.0:
+                    self._save_render_seconds()
+                    seconds_saved_t = time.monotonic()
+        except BaseException:
+            abort.set()  # the workers stop within half a second; their presets stay pending
+            raise
+        finally:
+            pool.shutdown(wait=True)
+            embed_pool.shutdown(wait=True)
+            self._running_workers = 1
+            self._save_render_seconds()
+
+    def _rendered_backlog(self) -> int:
+        with self._connect() as conn:
+            return int(conn.execute("SELECT COUNT(*) FROM presets WHERE status = 'rendered'").fetchone()[0])
+
+    def _defer_preset(self, row_id: int, reason: str) -> None:
+        """The PC may have been too busy: failed for now, tried once more alone at the end of a run.
+
+        Written to the DB, not only remembered: runs are often stopped before their end.
+        """
+        self._update_row(row_id, "failed", error=f"{_RETRY_ALONE_ERROR_PREFIX}{reason}")
+
+    def _render_deferred_alone(
+        self,
+        stop_event: threading.Event | None,
+        progress_cb: Callable[[dict[str, Any]], None] | None,
+    ) -> None:
+        """Render the presets that failed beside other workers once more, one at a time."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, preset_path, synth, error FROM presets WHERE status = 'failed' AND error LIKE ? ORDER BY id",
+                (f"{_RETRY_ALONE_ERROR_PREFIX}%",),
+            ).fetchall()
+        prefixes = self._active_library_prefixes()
+        rows = [
+            r
+            for r in rows
+            if self._in_library_prefixes(str(r["preset_path"]), prefixes) and self._synth_available(str(r["synth"]))
+        ]
+        if not rows:
+            return
+        if progress_cb:
+            progress_cb({**self.get_counts(), "log": f"Rendering {len(rows)} presets again, one at a time..."})
+        self._running_workers = 1
+        for r in rows:
+            if stop_event is not None and stop_event.is_set():
+                return
+            rid, p_path = int(r["id"]), Path(str(r["preset_path"]))
+            self._update_row(rid, "pending")
+            item = {
+                "id": rid,
+                "preset_path": str(r["preset_path"]),
+                "output_wav": str(_preview_path_for(self.config.cache_dir, p_path)),
+                "output_low_wav": str(_preview_low_path_for(self.config.cache_dir, p_path)),
+            }
+            try:
+                self._run_render_batch(str(r["synth"]), [item], stop_event, progress_cb)
+            except (MemoryError, _HostStartError):
+                gc.collect()
+            finally:
+                if self._still_pending_chunks([(str(r["synth"]), [item])]):
+                    self._update_row(rid, "failed", error=str(r["error"]))  # not decided: next run tries again
 
     def run(
         self,
@@ -1512,10 +2152,25 @@ class PresetIndexer:
         stop_event: threading.Event | None = None,
         progress_cb: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, int]:
-        """Scan libraries, render pending presets in isolated batches, embed, and export index."""
+        """Scan libraries, render pending presets in isolated workers, embed, and export the index."""
+        self._crashed_preset_ids.clear()
+        self._started_synths.clear()
+        self._planned_workers.clear()
+        self._eta = IndexEta()
+        if progress_cb is not None:
+            report = progress_cb
+            eta_lock = threading.Lock()  # render threads and the embedding report at the same time
+
+            def progress_cb(info: dict[str, Any]) -> None:
+                with eta_lock:
+                    info = self._with_time_left(info)
+                report(info)
+
+        self._follow_config()
         migrated = self._ensure_feature_version(progress_cb=progress_cb)
         added = self.scan_libraries()
         scan_stats = dict(self._last_scan_stats)
+        self._requeue_missing_plugin_failures()
         if retry_failed:
             self.reset_failed_to_pending()
 
@@ -1529,172 +2184,106 @@ class PresetIndexer:
                 extras.append(f"{scan_stats['renamed']} renamed")
             progress_cb({**self.get_counts(), "log": f"Library scan complete ({', '.join(extras)})."})
 
-        dirty = bool(migrated or scan_stats["modified"] or scan_stats["removed"] or scan_stats["renamed"])
-        last_export_t = time.monotonic()
+        def stopped() -> bool:
+            return stop_event is not None and stop_event.is_set()
+
+        state = _RunState(
+            dirty=bool(migrated or scan_stats["modified"] or scan_stats["removed"] or scan_stats["renamed"])
+            or self._get_meta(_EXPORT_PENDING_META_KEY) is not None,
+            last_export_t=time.monotonic(),
+        )
 
         # Embed any leftover rendered rows from an interrupted run first so rows with
         # missing/corrupt .npz artefacts are reset to 'pending' and rendered in this same run.
-        if stop_event is None or not stop_event.is_set():
-            if self._embed_rendered_oom_safe(stop_event, progress_cb) > 0:
-                dirty = True
+        if not stopped() and self._embed_rendered_oom_safe(stop_event, progress_cb) > 0:
+            state.dirty = True
 
-        enabled_prefixes = self._active_library_prefixes()
-        with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT id, preset_path, synth, preview_wav FROM presets WHERE status = 'pending' ORDER BY synth ASC, id ASC"
-            ).fetchall()
-
-        active_rows = [r for r in rows if self._in_library_prefixes(str(r["preset_path"]), enabled_prefixes)]
-        if limit is not None and limit > 0:
-            active_rows = active_rows[: int(limit)]
-
-        by_synth: dict[str, list[dict[str, Any]]] = {"serum1": [], "serum2": []}
-        for r in active_rows:
-            p_path = Path(str(r["preset_path"]))
-            by_synth.setdefault(str(r["synth"]), []).append(
-                {
-                    "id": int(r["id"]),
-                    "preset_path": str(r["preset_path"]),
-                    "output_wav": str(_preview_path_for(self.config.cache_dir, p_path)),
-                    "output_low_wav": str(_preview_low_path_for(self.config.cache_dir, p_path)),
-                }
-            )
-
-        chunk_size = max(1, int(self.config.batch_size_per_worker))
-        chunk_queue: collections.deque[tuple[str, list[dict[str, Any]]]] = collections.deque(
-            (synth_kind, by_synth[synth_kind][start : start + chunk_size])
-            for synth_kind in ("serum1", "serum2")
-            for start in range(0, len(by_synth.get(synth_kind, [])), chunk_size)
-        )
-
-        # Render in rounds and periodically publish the index so search works while indexing
-        # without rewriting hundreds of megabytes on every short batch. The worker count is
-        # re-checked against free memory every round (the CLAP/timbre models stay loaded in this
-        # process after the first embed), and halved after an out-of-memory error.
-        # The speed (Setup's "indexing_speed" in config.json) is re-read every round too, so the
-        # user can switch it while indexing runs; workers are sized by the memory they really use.
-        saved_peaks = self._load_worker_peaks()
-        worker_cap = 1 << 16  # lowered only after an out-of-memory error
-        last_workers = 0
-        last_speed: str | None = None
-        consecutive_oom = 0
         self._delete_stale_wav_in_run = not keep_existing_wav
         try:
-            while chunk_queue:
-                if stop_event is not None and stop_event.is_set():
-                    break
-                speed = read_indexing_speed()
-                if last_speed is not None and speed != last_speed:
-                    worker_cap = 1 << 16  # a new choice starts without the old out-of-memory cap
-                # Size by the synths of the chunks this round can take (Serum 2 workers need ~3x the RAM)
-                upcoming = {synth_kind for synth_kind, _items in itertools.islice(chunk_queue, 0, min(worker_cap, 64))}
-                budget = self.config.render_budget(speed=speed, worker_bytes=self._worker_mem_estimate(upcoming))
-                workers = max(1, min(worker_cap, budget.workers))
-                if progress_cb and (workers != last_workers or speed != last_speed):
-                    progress_cb(
-                        {
-                            **self.get_counts(),
-                            "speed": speed,
-                            "workers": workers,
-                            "log": f"{budget.describe(workers)}{_free_memory_note()}...",
-                        }
-                    )
-                last_workers = workers
-                last_speed = speed
-                round_chunks = [chunk_queue.popleft() for _ in range(min(workers, len(chunk_queue)))]
-
-                mem_error: MemoryError | None = None
-                with ThreadPoolExecutor(max_workers=workers) as pool:
-                    futures = [
-                        pool.submit(
-                            self._run_render_batch,
-                            synth_kind,
-                            items,
-                            stop_event,
-                            progress_cb,
-                        )
-                        for synth_kind, items in round_chunks
-                    ]
-                    for fut in futures:
-                        try:
-                            fut.result()
-                        except MemoryError as exc:
-                            mem_error = exc
-                saved_peaks = self._save_worker_peaks(saved_peaks)
-                if mem_error is not None:
-                    consecutive_oom += 1
-                    if workers <= 1 and consecutive_oom > _MAX_OOM_RETRIES:
-                        raise mem_error
-                    worker_cap = max(1, workers // 2)
-                    self._recover_from_oom(progress_cb, f"rendering with {workers} workers; retrying with {worker_cap}")
-                    # Put back whatever this round did not get to, so nothing is skipped in this run
-                    chunk_queue.extendleft(reversed(self._still_pending_chunks(round_chunks)))
-                    continue
-
-                if stop_event is None or not stop_event.is_set():
-                    try:
-                        embedded = self._embed_rendered_oom_safe(stop_event, progress_cb)
-                    except MemoryError:
-                        consecutive_oom += 1
-                        if consecutive_oom > _MAX_OOM_RETRIES:
-                            raise
-                        worker_cap = max(1, workers // 2)
-                        continue  # rendered rows stay 'rendered' and are embedded after the next round
-                    consecutive_oom = 0
-                    if embedded > 0:
-                        dirty = True
-                    now_mono = time.monotonic()
-                    index_missing = not (self.config.index_dir / "metadata.json").is_file()
-                    if dirty and (index_missing or now_mono - last_export_t >= _MID_RUN_EXPORT_INTERVAL_SEC):
-                        self.export_index(compute_hub_stats=False)
-                        dirty = False
-                        last_export_t = time.monotonic()
-
+            self._render_all(state, limit, stop_event, progress_cb)
+            if not stopped():
+                self._render_deferred_alone(stop_event, progress_cb)
         finally:
             self._delete_stale_wav_in_run = True
 
-        stopped = stop_event is not None and stop_event.is_set()
-        if not stopped:
-            if self._embed_rendered_oom_safe(stop_event, progress_cb) > 0:
-                dirty = True
+        if not stopped() and self._embed_rendered_oom_safe(stop_event, progress_cb) > 0:
+            state.dirty = True
 
-        index_missing = not all(
-            (self.config.index_dir / fname).is_file()
-            for fname in ("timbre.npy", "fingerprints.npy", "clap.npy", "hub_mean.npy", "metadata.json")
-        )
+        def index_missing() -> bool:
+            return not all(
+                (self.config.index_dir / fname).is_file()
+                for fname in ("timbre.npy", "fingerprints.npy", "clap.npy", "hub_mean.npy", "metadata.json")
+            )
+
+        # First make the presets findable, then work out the search statistics (minutes for a big
+        # library): a pause or a crash during them loses nothing.
+        exported: int | None = None
+        if state.dirty or index_missing():
+            if progress_cb:
+                progress_cb({**self.get_counts(), "current_preset": "Saving the index...", "log": "Saving the index..."})
+            exported = self.export_index(compute_hub_stats=False)
+        if not stopped():
+            try:
+                exported = self.export_index(compute_hub_stats=True, progress_cb=progress_cb, stop_event=stop_event)
+            except _ExportCancelled:
+                pass
         counts = self.get_counts()
-        if dirty or index_missing or not stopped:
-            if progress_cb:
-                progress_cb({**counts, "current_preset": "Saving the index...", "log": "Saving the index..."})
-            exported = self.export_index(compute_hub_stats=True, progress_cb=progress_cb)
-            counts = self.get_counts()
-            if progress_cb:
-                progress_cb({**counts, "current_preset": "", "log": f"Index saved ({exported} presets ready)."})
-        elif progress_cb:
-            progress_cb({**counts, "current_preset": "", "log": "Indexing stopped."})
+        if progress_cb:
+            log = "Indexing stopped." if exported is None else f"Index saved ({exported} presets ready)."
+            progress_cb({**counts, "current_preset": "", "log": log})
         return counts
 
 
-def _lower_own_priority() -> None:
-    """The CLI indexer (run by Setup) also embeds and exports in this process: yield to the DAW / desktop.
+class IndexLock:
+    """One indexer per index: Setup and the plugin's backend each start their own process."""
 
-    Render workers already run below normal (Popen creationflags on Windows, os.nice in the worker).
-    """
-    try:
-        if sys.platform == "win32":
-            import ctypes
+    def __init__(self, index_dir: Path) -> None:
+        self.path = index_dir / "indexer.lock"
+        self._fh: Any = None
 
-            BELOW_NORMAL_PRIORITY_CLASS = 0x4000
-            kernel32 = ctypes.windll.kernel32
-            kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS)
-        else:
-            os.nice(5)
-    except Exception:
-        pass
+    def acquire(self, wait_sec: float = 0.0) -> bool:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        deadline = time.monotonic() + wait_sec
+        while True:
+            fh = open(self.path, "a+b")
+            try:
+                if sys.platform == "win32":
+                    import msvcrt
+
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self._fh = fh  # released by the OS when this process ends, however it ends
+                return True
+            except OSError:
+                fh.close()
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.5)
+
+    def release(self) -> None:
+        if self._fh is not None:
+            self._fh.close()
+            self._fh = None
+
+
+def _watch_stop_file(path: Path, stop_event: threading.Event) -> None:
+    def _poll() -> None:
+        while not stop_event.is_set():
+            if path.exists():
+                stop_event.set()
+                return
+            time.sleep(0.3)
+
+    threading.Thread(target=_poll, daemon=True).start()
 
 
 def main() -> int:
-    _lower_own_priority()
+    # Embedding and exports run in this process too (render workers lower themselves)
+    lower_process_priority()
     parser = argparse.ArgumentParser(description="Batch index Serum 1 & Serum 2 presets.")
     parser.add_argument("--limit", type=int, default=None, help="Max pending presets to render in this run.")
     parser.add_argument("--retry-failed", action="store_true", help="Retry previously failed presets.")
@@ -1713,10 +2302,30 @@ def main() -> int:
         action="store_true",
         help="Print one JSON object per progress update (used by SerumFinderSetup.exe).",
     )
+    parser.add_argument(
+        "--stop-file",
+        type=Path,
+        default=None,
+        help="Started by server.py: stop cleanly once this file exists, and end with the server.",
+    )
     args = parser.parse_args()
 
+    stop_event = threading.Event()
+    if args.stop_file is not None:
+        from src.render_worker import _exit_when_parent_dies
+
+        _exit_when_parent_dies()
+        _watch_stop_file(args.stop_file, stop_event)
+
     cfg = load_config()
+    index_lock = IndexLock(cfg.index_dir)
+    if not args.export_only and not index_lock.acquire(wait_sec=10.0):
+        msg = "Another indexing run is already using this index (the plugin or Setup). Stop it first."
+        print(json.dumps({"log": msg}, ensure_ascii=True) if args.json_progress else msg, flush=True)
+        print(msg, file=sys.stderr, flush=True)
+        return 1
     indexer = PresetIndexer(config=cfg)
+    indexer.follow_config_path = DEFAULT_CONFIG_PATH
     if args.export_only:
         exported = indexer.export_index(
             progress_cb=lambda info: print(str(info.get("log", "")), flush=True) if info.get("log") else None
@@ -1732,7 +2341,8 @@ def main() -> int:
             if args.json_progress:
                 payload = {
                     k: info.get(k)
-                    for k in ("total", "pending", "rendered", "indexed", "failed", "current_preset", "log", "speed", "workers")
+                    for k in ("total", "pending", "rendered", "indexed", "failed", "current_preset", "log", "speed", "workers",
+                              "eta_seconds", "eta_work", "eta_measured")
                     if k in info
                 }
                 print(json.dumps(payload, ensure_ascii=True), flush=True)
@@ -1746,6 +2356,7 @@ def main() -> int:
             limit=args.limit,
             retry_failed=args.retry_failed,
             keep_existing_wav=args.keep_existing_wav,
+            stop_event=stop_event,
             progress_cb=_print_progress,
         )
     except MemoryError:

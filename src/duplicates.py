@@ -74,8 +74,13 @@ def group_duplicates(
     fp_chunks: list[np.ndarray],
     expected_anchors: int,
     fp_threshold: float = FINGERPRINT_DUP_THRESHOLD,
+    fp_slots: list[list[int]] | None = None,
+    reduced_slots: tuple[int, ...] = (),
 ) -> tuple[list[int], list[list[int]]]:
     """Group duplicate presets using exact hashes and >fp_threshold all-anchor fingerprint similarity.
+
+    With `fp_slots` (ANCHOR_NOTES slot of every fingerprint row), presets that have exactly the
+    `reduced_slots` take part too: such a pair is compared on the slots both presets have.
 
     Returns (group_ids_per_preset, duplicate_groups_with_len_ge_2).
     """
@@ -111,8 +116,15 @@ def group_duplicates(
                 seen_content[ch] = i
 
     if expected_anchors > 0:
+        reduced = list(reduced_slots) if fp_slots is not None else []
+
+        def is_reduced(i: int) -> bool:
+            return bool(reduced) and fp_slots is not None and list(fp_slots[i]) == reduced
+
         full_idxs = [
-            i for i, fp in enumerate(fp_chunks) if fp.ndim == 2 and fp.shape[0] == expected_anchors
+            i
+            for i, fp in enumerate(fp_chunks)
+            if fp.ndim == 2 and (fp.shape[0] == expected_anchors or is_reduced(i))
         ]
         k = len(full_idxs)
         if k >= 2:
@@ -120,10 +132,12 @@ def group_duplicates(
             # dot(r[a0], c[a0]) > fp_threshold for any single anchor a0. Computing only the
             # upper-triangle tiles of one anchor cuts FLOPs ~10-20x and peak RAM ~40x while
             # remaining lossless (with a small float32 rounding margin).
-            a0 = expected_anchors // 2
+            a0 = reduced[len(reduced) // 2] if reduced else expected_anchors // 2
             screen_thresh = fp_threshold - 1e-4
             block_size = 1024
-            anchor0 = np.stack([fp_chunks[i][a0].astype(np.float32) for i in full_idxs])  # (K, D)
+            anchor0 = np.stack(
+                [fp_chunks[i][reduced.index(a0) if is_reduced(i) else a0].astype(np.float32) for i in full_idxs]
+            )  # (K, D)
             cand_pairs: list[tuple[int, int]] = []
             for r0 in range(0, k, block_size):
                 r1 = min(k, r0 + block_size)
@@ -152,7 +166,10 @@ def group_duplicates(
                 idx_r, idx_c = full_idxs[r], full_idxs[c]
                 if find(idx_r) == find(idx_c):
                     continue
-                per_anchor = np.einsum("ij,ij->i", _get_fp(r), _get_fp(c))
+                fp_r, fp_c = _get_fp(r), _get_fp(c)
+                if fp_r.shape[0] != fp_c.shape[0]:
+                    fp_r, fp_c = (fp if fp.shape[0] == len(reduced) else fp[reduced] for fp in (fp_r, fp_c))
+                per_anchor = np.einsum("ij,ij->i", fp_r, fp_c)
                 if float(per_anchor.min()) > fp_threshold:
                     union(idx_r, idx_c)
 

@@ -17,6 +17,7 @@
  #include <spawn.h>
  #include <sys/types.h>
  #include <sys/wait.h>
+ #include <unistd.h>
  #include <string>
  #include <vector>
  #if JUCE_MAC
@@ -330,6 +331,48 @@ bool isBackendPidAlive(int pid, bool requirePythonImage = false)
     return !requirePythonImage;
    #endif
 #endif
+}
+
+// startup.json outlives a reboot, and its PID may by now belong to some other Python program.
+// Ours was started before it wrote the file, so a process younger than the file is not ours.
+// "Unknown" counts as ours: it still has to be a Python process.
+bool isYoungerThanFile(int pid, double updatedSec)
+{
+    if (pid <= 0 || updatedSec <= 0.0)
+        return false;
+    double startedSec = 0.0;
+#if JUCE_WINDOWS
+    if (HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid)))
+    {
+        FILETIME created {}, exited {}, kernel {}, user {};
+        if (GetProcessTimes(h, &created, &exited, &kernel, &user))
+        {
+            ULARGE_INTEGER t;
+            t.LowPart = created.dwLowDateTime;
+            t.HighPart = created.dwHighDateTime;
+            startedSec = static_cast<double>(t.QuadPart) / 1.0e7 - 11644473600.0;
+        }
+        CloseHandle(h);
+    }
+#elif JUCE_MAC
+    proc_bsdinfo info {};
+    if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, sizeof(info)) == static_cast<int>(sizeof(info)))
+        startedSec = static_cast<double>(info.pbi_start_tvsec);
+#else
+    // Boot time + field 22 of /proc/<pid>/stat (counted after the ")" that ends the program name)
+    const auto stat = juce::File("/proc/" + juce::String(pid) + "/stat").loadFileAsString();
+    const auto fields = juce::StringArray::fromTokens(stat.fromLastOccurrenceOf(")", false, false).trim(), " ", "");
+    const auto boot = juce::File("/proc/stat").loadFileAsString().fromFirstOccurrenceOf("btime ", false, false).getDoubleValue();
+    const auto ticks = static_cast<double>(sysconf(_SC_CLK_TCK));
+    if (fields.size() > 19 && boot > 0.0 && ticks > 0.0)
+        startedSec = boot + fields[19].getDoubleValue() / ticks;
+#endif
+    return startedSec > 0.0 && startedSec > updatedSec + 5.0;
+}
+
+bool isRecordedBackendAlive(const StartupInfo& info)
+{
+    return isBackendPidAlive(info.pid) && ! isYoungerThanFile(info.pid, info.updatedSec);
 }
 
 void killBackendPid(int pid)
@@ -654,7 +697,7 @@ BackendStatus BackendClient::evaluateOfflineLocked(bool allowAutoStart)
     const double nowSec = static_cast<double>(now) / 1000.0;
     const auto info = readStartupInfo();
     const bool ourAlive = sv.proc != nullptr && sv.proc->isRunning();
-    const bool pidAlive = isBackendPidAlive(info.pid);
+    const bool pidAlive = isRecordedBackendAlive(info);
     // A fresh launch marker means some plugin is launching Python right now, unless the marker
     // is our own and our process is already dead (Python failed before writing anything).
     const bool ourMarker = sv.lastSpawnMs > 0
@@ -810,7 +853,7 @@ bool BackendClient::launchServerLocked()
     // Another DAW process may have launched one while we waited for the lock.
     juce::var health;
     const auto info = readStartupInfo();
-    if (checkHealth(health) || (isBackendPidAlive(info.pid) && info.stage != "error"))
+    if (checkHealth(health) || (isRecordedBackendAlive(info) && info.stage != "error"))
         return true;
 
     startupFile().deleteFile();  // never show a previous run's error for this launch
@@ -861,7 +904,8 @@ void BackendClient::forceRestart()
     const auto info = readStartupInfo();
     if (sv.proc != nullptr && sv.proc->isRunning())
         sv.proc->kill();
-    killBackendPid(info.pid);  // started by another plugin instance / DAW, or the real interpreter behind a venv launcher
+    if (isRecordedBackendAlive(info))
+        killBackendPid(info.pid);  // started by another plugin instance / DAW, or the real interpreter behind a venv launcher
     sv.proc.reset();
     juce::Thread::sleep(300);  // let the OS release the listening port
 

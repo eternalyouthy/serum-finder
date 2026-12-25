@@ -18,8 +18,9 @@ News and updates: Telegram channel [t.me/serumfinder](https://t.me/serumfinder).
 
 ## How matching works
 
-1. **Indexing.** Every preset is rendered through your own Serum, with its FX as shipped, at 10 notes
-   (C1..F#5, every 6 semitones; Serum 2 clip players disabled so embedded loops do not mask patch timbre).
+1. **Indexing.** Every preset is rendered through your own Serum, with its FX as shipped, at 5 notes
+   (C1..C5, one per octave; Serum 2 clip players disabled so embedded loops do not mask patch timbre).
+   Presets indexed by earlier versions at 10 notes stay valid and are not indexed again.
    The patch is reloaded before each note. Each render becomes both a semitone-spaced CQT spectrogram
    fingerprint and a 256-dim embedding from a custom **2.5M-parameter** (`2,488,557` params) 2D ResNet ONNX
    timbre encoder (`models/timbre_encoder_v3.onnx`, `9.51 MB`) trained from scratch on 104-bin CQT
@@ -34,7 +35,7 @@ News and updates: Telegram channel [t.me/serumfinder](https://t.me/serumfinder).
 3. **Duplicates.** Identical presets (same file, same Serum 1 chunk or Serum 2 parameter tree, or
    near-identical fingerprints) are collapsed into one result, shown as "also in: ...".
 
-Changing the feature schema bumps `FEATURE_VERSION` in `src/features.py` (currently `6`); the indexer
+Changing the feature schema bumps `FEATURE_VERSION` in `src/features.py` (currently `7`); the indexer
 then re-renders the library automatically.
 
 ### Training data & coverage

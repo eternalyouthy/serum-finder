@@ -408,6 +408,7 @@ private:
     void pollIndexStatusAsync();
     // Indexing speed (SFIndexSpeed.h): stored by the backend, applied from the next batch
     void setIndexSpeedAsync(const juce::String& speed);
+    void sendIndexSpeed();
     void updateSpeedUi();
     void updateIndexButtons();  // Start / Resume / Pause text, role and enabled state
     void showSpeedInfo(bool shouldShow);
@@ -434,6 +435,9 @@ private:
     bool isIndexing { false };
     bool isDraggingOut { false };
     bool configLoaded { false };
+    bool configLoadBusy { false };
+    juce::String confirmedSpeed;  // last speed the backend accepted or reported
+    int statusSeq { 0 };
     bool indexStatusLoaded { false };
     bool backendOnline { false };
     bool backendFailed { false };  // Error state: shows "Error (reason) ->" and the Restart button

@@ -15,6 +15,7 @@ inline const char* const kRepoUrl = "https://github.com/eternalyouthy/serum-find
 inline const char* const kMaintainerUrl = "https://github.com/eternalyouthy";
 inline const char* const kCoffeeUrl = "https://buymeacoffee.com/serumfinder";
 inline const char* const kDonateRubUrl = "https://t.me/tribute/app?startapp=dVQJ";
+inline const char* const kFullVersionUrl = "https://t.me/synthfinderlicense_bot";
 
 class AboutOverlay : public juce::Component
 {
@@ -36,6 +37,10 @@ public:
         coffeeBtn.onClick = [] { juce::URL(kCoffeeUrl).launchInDefaultBrowser(); };
         donateRubBtn.getProperties().set(kRole, kDonate);
         donateRubBtn.onClick = [] { juce::URL(kDonateRubUrl).launchInDefaultBrowser(); };
+        fullVersionBtn.getProperties().set(kRole, kPrimary);
+        fullVersionBtn.onClick = [] { juce::URL(kFullVersionUrl).launchInDefaultBrowser(); };
+        fullVersionBtn.setTooltip(kFullVersionUrl);
+        addAndMakeVisible(fullVersionBtn);
         addAndMakeVisible(coffeeBtn);
         addAndMakeVisible(donateRubBtn);
         addAndMakeVisible(githubBtn);
@@ -47,10 +52,13 @@ public:
     {
         // Bottom row: GitHub left, Telegram Channel centred, Close right.
         // Row above it: the two donate buttons, centred, same height as the bottom row.
+        // Above them, over the full width: the full version.
         auto area = cardBounds().reduced((int) kPad);
         auto buttons = area.removeFromBottom((int) kButtonsH);
         area.removeFromBottom((int) kGapBetweenRows);
         auto donateRow = area.removeFromBottom((int) kButtonsH);
+        area.removeFromBottom((int) kGapBetweenRows);
+        fullVersionBtn.setBounds(area.removeFromBottom((int) kButtonsH));
         githubBtn.setBounds(buttons.removeFromLeft(96));
         closeBtn.setBounds(buttons.removeFromRight(90));
         telegramBtn.setBounds(cardBounds().withSizeKeepingCentre(160, (int) kButtonsH).withY(buttons.getY()));
@@ -166,8 +174,8 @@ private:
     static constexpr float kGapBetweenRows = 10.0f;
     static constexpr float kBodyFont = 13.0f;
 
-    // gap under the text + donate row + gap + GitHub / Telegram / Close row
-    static float buttonsBlockH() { return kGapAboveButtons + kButtonsH + kGapBetweenRows + kButtonsH; }
+    // gap under the text + full version row + donate row + GitHub / Telegram / Close row
+    static float buttonsBlockH() { return kGapAboveButtons + 3.0f * kButtonsH + 2.0f * kGapBetweenRows; }
 
     static juce::String bodyText()
     {
@@ -177,10 +185,7 @@ private:
                "\n\n"
                "Added new presets or folders? Open the Libraries & Indexer tab to add folders and index new "
                "presets right inside the plugin. For a new version, download and run the setup from GitHub - "
-               "your existing index is kept."
-               "\n\n"
-               "Found a bug or know a fix? Open an issue or a pull request on GitHub, or write in the Telegram "
-               "channel. It is run in Russian, but messages in any language are welcome.";
+               "your existing index is kept.";
     }
 
     static juce::TextLayout bodyLayout(float width, juce::Colour colour)
@@ -212,6 +217,7 @@ private:
 
     std::function<Palette()> paletteOf;
     std::function<void()> onClose;
+    juce::TextButton fullVersionBtn { "Buy the full version via Telegram" };
     juce::TextButton coffeeBtn { "Buy me a coffee" };
     juce::TextButton donateRubBtn { "Donate (RUB/CIS)" };
     juce::TextButton githubBtn { "GitHub" };

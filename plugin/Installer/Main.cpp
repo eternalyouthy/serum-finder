@@ -7,6 +7,7 @@
 
 #include <JuceHeader.h>
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <memory>
@@ -266,6 +267,16 @@ bool extractPayloadFromZip(juce::ZipFile& zip, const juce::File& targetDir, juce
             continue;  // written last only after everything else succeeded
         const auto* entry = zip.getEntry(i);
         const bool isBundleEntry = entry != nullptr && bundleOfEntry(entry->filename).isNotEmpty();
+#if ! JUCE_WINDOWS
+        // Written over in place, a file a running backend has mapped (or a signed macOS binary)
+        // breaks that process. Removing the name first leaves the old copy to whoever has it open.
+        if (entry != nullptr && ! isBundleEntry)
+        {
+            const auto old = targetDir.getChildFile(entry->filename);
+            if (old.existsAsFile() || old.isSymbolicLink())
+                old.deleteFile();
+        }
+#endif
         const auto resUnpack = zip.uncompressEntry(i, isBundleEntry ? stageDir : targetDir, true);
         if (resUnpack.failed())
         {
@@ -275,6 +286,25 @@ bool extractPayloadFromZip(juce::ZipFile& zip, const juce::File& targetDir, juce
             return false;
         }
     }
+
+    // Antivirus and Explorer hold freshly written folders for a moment: try again for ~3 s.
+    auto moveWithRetry = [](const juce::File& from, const juce::File& to, juce::String& why) -> bool {
+        for (int i = 0; i < 12; ++i)
+        {
+            if (i > 0)
+                juce::Thread::sleep(250);
+#if JUCE_WINDOWS
+            if (MoveFileExW(from.getFullPathName().toWideCharPointer(), to.getFullPathName().toWideCharPointer(), 0))
+                return true;
+            why = "Windows error " + juce::String((int) GetLastError());
+#else
+            if (from.moveFileTo(to))
+                return true;
+            why = "error " + juce::String(errno);
+#endif
+        }
+        return false;
+    };
 
     auto swapStagedBundle = [&](const juce::String& bundleName) -> bool {
         auto staged = stageDir.getChildFile(bundleName);
@@ -288,16 +318,18 @@ bool extractPayloadFromZip(juce::ZipFile& zip, const juce::File& targetDir, juce
         if (bak.exists())
             bak.deleteRecursively();
         const bool hadOld = live.exists();
-        if (hadOld && !live.moveFileTo(bak))
+        juce::String why, ignored;
+        if (hadOld && !moveWithRetry(live, bak, why))
         {
-            outError = "Could not replace " + live.getFullPathName() + " (file may be in use).";
+            outError = "Could not replace " + live.getFullPathName() + " (" + why + "; the file may be in use).";
             return false;
         }
-        if (!staged.moveFileTo(live))
+        if (!moveWithRetry(staged, live, why))
         {
             if (hadOld)
-                bak.moveFileTo(live);
-            outError = "Could not finalize extracted bundle " + bundleName + " in " + targetDir.getFullPathName();
+                moveWithRetry(bak, live, ignored);
+            outError = "Could not finalize extracted bundle " + bundleName + " in " + targetDir.getFullPathName()
+                     + " (" + why + ").";
             return false;
         }
         if (bak.exists())
@@ -1864,6 +1896,7 @@ public:
         int total = 0, indexed = 0, rendered = 0, failed = 0, pending = 0;
         int workers = 0;      // parallel render workers in use (0 = not reported yet)
         juce::String speed;   // indexing speed those workers were sized for
+        int etaSeconds = -1;  // time left from the indexer (src/index_eta.py); -1 = still measuring
         juce::String current, log;
         bool done = false;
     };
@@ -1941,6 +1974,8 @@ public:
             if (v.hasProperty("log"))
                 last.log = v["log"].toString();
             last.workers = pick("workers", last.workers);
+            if (v.hasProperty("eta_seconds"))
+                last.etaSeconds = v["eta_seconds"].isVoid() ? -1 : (int) v["eta_seconds"];
             if (v.hasProperty("speed"))
                 last.speed = v["speed"].toString();
             last.done = (bool) v.getProperty("done", false);
@@ -2345,7 +2380,7 @@ public:
         // --prefer-binary: newest releases of llvmlite / numba / cbor2 ship arm64-only macOS wheels, so on
         // Intel Macs pip would try (and fail) to compile them; take the newest version with a wheel instead.
         juce::StringArray pipCmd { venvPython().getFullPathName(), "-X", "utf8", "-m", "pip", "install", "--disable-pip-version-check",
-                                   "--prefer-binary", "-r", projectRoot.getChildFile("requirements.txt").getFullPathName() };
+                                   "--prefer-binary", "--no-compile", "-r", projectRoot.getChildFile("requirements.txt").getFullPathName() };
 #if ! JUCE_WINDOWS && ! JUCE_MAC
         // Linux: PyPI's torch wheel pulls ~3 GB of CUDA libraries; the backend runs on the CPU only.
         pipCmd.addArray({ "--extra-index-url", "https://download.pytorch.org/whl/cpu" });
@@ -2517,7 +2552,7 @@ private:
         return captureOutput({ venvPython().getFullPathName(), "-X", "utf8", "-c",
                                "import numpy, librosa, soundfile, torch, transformers, onnxruntime, dawdreamer, pedalboard, fastapi, uvicorn, "
                                "serum2_preset_loader, dotenv, multipart; print('ok')" },
-                             120000)
+                             600000)  // the first import also compiles every module (pip ran with --no-compile)
                    .endsWith("ok");
     }
 
@@ -2952,7 +2987,6 @@ public:
     {
         env = detectEnvironment();
         mergeExistingConfig(env);
-        alreadyIndexed = countIndexedPresets(env.projectRoot);
 
         s1Row.setPath(env.s1Plugin);
         s2Row.setPath(env.s2Plugin);
@@ -3216,14 +3250,48 @@ private:
         });
     }
 
+    // Counting files and reading the index's metadata.json takes seconds for a big library or a
+    // network folder: off the message thread. Folders show their last count until it is done.
     void recount()
     {
+        showCounts();
+        const int seq = ++recountSeq;
+        const auto folders = env.folders;
+        const auto root = env.projectRoot;
+        const bool readIndex = ! indexCounted;
+        juce::Component::SafePointer<SetupPage> safe(this);
+        juce::Thread::launch([safe, seq, folders, root, readIndex]() mutable {
+            for (auto& f : folders)
+                countPresets(f);
+            const int indexed = readIndex ? countIndexedPresets(root) : 0;
+            juce::MessageManager::callAsync([safe, seq, folders, readIndex, indexed] {
+                if (safe == nullptr)
+                    return;
+                if (readIndex)
+                {
+                    safe->alreadyIndexed = indexed;
+                    safe->indexCounted = true;
+                }
+                if (seq == safe->recountSeq)
+                    for (auto& mine : safe->env.folders)
+                        for (const auto& f : folders)
+                            if (f.path == mine.path)
+                            {
+                                mine.presetCount = f.presetCount;
+                                mine.serum1Count = f.serum1Count;
+                                mine.serum2Count = f.serum2Count;
+                                mine.synth = f.synth;
+                            }
+                safe->showCounts();
+            });
+        });
+    }
+
+    void showCounts()
+    {
         total = 0;
-        for (auto& f : env.folders)
-        {
-            countPresets(f);
+        for (const auto& f : env.folders)
             total += juce::jmax(0, f.presetCount);
-        }
         folderList.updateContent();
         folderList.repaint();
         updateInstallEnabled();
@@ -3338,7 +3406,8 @@ private:
     juce::Label errorLabel;
     juce::Rectangle<int> pluginsTitle, foldersTitle, destTitle, dawHintArea, footerLine, summaryArea;
     std::unique_ptr<juce::FileChooser> chooser;
-    int total = 0, alreadyIndexed = 0;
+    int total = 0, alreadyIndexed = 0, recountSeq = 0;
+    bool indexCounted = false;
     bool installBusy = false;
     PythonBanner pyBanner;
     std::unique_ptr<PythonEnvJob> pyJob;
@@ -4282,8 +4351,6 @@ private:
                     safe->onFinished(ok, paused, message, p);
             });
         };
-        runStartMs = juce::Time::getMillisecondCounterHiRes();
-        doneAtStart = -1;
         indexPage.progress = -1.0;
         indexPage.setRunning(true);
         runner->startThread();
@@ -4344,23 +4411,11 @@ private:
         if (runner == nullptr || p.total <= 0)
             return;
         lastProgress = p;
-        const int doneCount = p.indexed + p.failed;
-        if (doneAtStart < 0)
-        {
-            doneAtStart = doneCount;
-            runStartMs = juce::Time::getMillisecondCounterHiRes();
-        }
-        juce::String eta;
-        const double elapsedSec = (juce::Time::getMillisecondCounterHiRes() - runStartMs) / 1000.0;
-        const int doneThisRun = doneCount - doneAtStart;
-        const int needSamples = juce::jlimit(1, 20, p.total - doneAtStart);  // fewer than 20 left: don't wait for 20
-        if (doneThisRun >= needSamples && elapsedSec > 5.0)
-        {
-            const int minutes = (int) std::ceil((p.total - doneCount) * (elapsedSec / doneThisRun) / 60.0);
-            eta = trf("about {0} left", { formatMinutes(minutes) });
-        }
-        else
-            eta = tr("estimating time...");
+        // The indexer works it out, the same one the plugin shows: it knows what a preset of each
+        // synth costs on this PC and how many workers each gets.
+        const auto eta = p.etaSeconds > 0 ? trf("about {0} left", { formatMinutes((p.etaSeconds + 59) / 60) })
+                       : p.etaSeconds == 0 ? tr("almost done, saving the index...")
+                                           : tr("estimating time...");
         indexPage.showProgress(p, eta);
     }
 
@@ -4403,8 +4458,6 @@ private:
     ConfirmOverlay dialog;  // declared last-ish so it is created after the pages and sits above them
     std::unique_ptr<IndexRunner> runner;
     IndexRunner::Progress lastProgress;
-    double runStartMs = 0.0;
-    int doneAtStart = -1;
     bool skipToDone = false;
 };
 

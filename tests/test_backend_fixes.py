@@ -42,6 +42,8 @@ def _asgi_request(
     raw_headers = [(k.lower(), v) for k, v in (headers or [])]
     if body and not any(k == b"content-length" for k, _ in raw_headers):
         raw_headers.append((b"content-length", str(len(body)).encode("ascii")))
+    if not any(k == b"host" for k, _ in raw_headers):
+        raw_headers.append((b"host", b"127.0.0.1:8765"))
 
     scope = {
         "type": "http",
@@ -771,10 +773,10 @@ class TestBugFixes(unittest.TestCase):
                     export_calls = 0
                     orig_export = PresetIndexer.export_index
 
-                    def _counting_export(self_idx: PresetIndexer) -> int:
+                    def _counting_export(self_idx: PresetIndexer, **kwargs: Any) -> int:
                         nonlocal export_calls
                         export_calls += 1
-                        return orig_export(self_idx)
+                        return orig_export(self_idx, **kwargs)
 
                     with mock.patch.object(PresetIndexer, "export_index", _counting_export):
                         st, _ = _asgi_json(
@@ -801,14 +803,14 @@ class TestBugFixes(unittest.TestCase):
                     active_exports = 0
                     max_concurrent_exports = 0
 
-                    def _slow_export(self_idx: PresetIndexer) -> int:
+                    def _slow_export(self_idx: PresetIndexer, **kwargs: Any) -> int:
                         nonlocal active_exports, max_concurrent_exports
                         active_exports += 1
                         max_concurrent_exports = max(max_concurrent_exports, active_exports)
                         slow_entered.set()
                         slow_release.wait(timeout=2.0)
                         try:
-                            return orig_export(self_idx)
+                            return orig_export(self_idx, **kwargs)
                         finally:
                             active_exports -= 1
 
@@ -930,12 +932,12 @@ class TestBugFixes(unittest.TestCase):
                     block_run = threading.Event()
                     run_started = threading.Event()
 
-                    def _blocked_run(self_idx: PresetIndexer, **kwargs: Any) -> dict[str, int]:
+                    def _blocked_run(*_args: Any) -> bool:
                         run_started.set()
                         block_run.wait(timeout=2.0)
-                        return self_idx.get_counts()
+                        return True
 
-                    with mock.patch.object(PresetIndexer, "run", _blocked_run):
+                    with mock.patch.object(srv, "run_index_job", _blocked_run):
                         srv._index_status.update({"total": 0, "indexed": 0, "pending": 0, "failed": 0, "rendered": 0})
                         st, body = _asgi_json(srv.app, "POST", "/index/start", {})
                         self.assertEqual(st, 200)
@@ -945,9 +947,35 @@ class TestBugFixes(unittest.TestCase):
                         self.assertTrue(live_status["running"])
                         self.assertEqual(live_status["indexed"], 3)
                         self.assertEqual(live_status["total"], 3)
+                        # Folders can be changed while indexing; the index is exported again after it
+                        folders = [{"name": "L1", "synth": "serum1", "path": str(lib1), "enabled": True}]
+                        st, _ = _asgi_json(
+                            srv.app,
+                            "POST",
+                            "/config",
+                            {"serum1_plugin_path": "", "serum2_plugin_path": "", "preset_libraries": folders},
+                        )
+                        self.assertEqual(st, 200)
+                        self.assertTrue(srv._libs_changed_while_indexing)
                         block_run.set()
                         if srv._index_thread is not None:
                             srv._index_thread.join(timeout=3.0)
+                        if srv._refresh_thread is not None:
+                            srv._refresh_thread.join(timeout=5.0)
+                        self.assertFalse(srv._libs_changed_while_indexing)
+                        meta = json.loads((cfg.index_dir / "metadata.json").read_text(encoding="utf-8"))
+                        self.assertEqual({p["library_name"] for p in meta["presets"]}, {"L1"})
+
+                    # 8) Requests caused by a web page are refused; the plugin's own are not
+                    for hdr, want in (
+                        ((b"origin", b"http://evil.example"), 403),
+                        ((b"sec-fetch-site", b"cross-site"), 403),
+                        ((b"host", b"evil.example:8765"), 403),
+                        ((b"host", b"localhost:8765"), 200),
+                        ((b"host", b"[::1]:8765"), 200),
+                    ):
+                        st, _h, _b = _asgi_request(srv.app, "GET", "/index/status", headers=[hdr])
+                        self.assertEqual(st, want, hdr)
             finally:
                 srv._config = orig_cfg
                 srv._embedder = orig_emb

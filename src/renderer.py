@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import gc
 import os
 import struct
 import sys
@@ -18,6 +19,10 @@ import soundfile as sf
 
 class SilentRenderError(RuntimeError):
     """Raised when a rendered preset produces only silence."""
+
+
+class HostBrokenError(RuntimeError):
+    """The plugin could not be loaded again: this process cannot render any more."""
 
 
 @dataclass
@@ -52,15 +57,8 @@ def resolve_vst3_path(plugin_path: Path) -> Path:
                 matches = sorted(arch_dir.glob("*.vst3"))
                 if matches:
                     return matches[0]
-        elif sys.platform == "darwin":
-            # macOS .vst3 / .vst packages are bundles; pedalboard & dawdreamer load the bundle path directly
-            return plugin_path
-        else:
-            linux_dir = plugin_path / "Contents" / "x86_64-linux"
-            if linux_dir.is_dir():
-                matches = sorted(linux_dir.glob("*.so"))
-                if matches:
-                    return matches[0]
+        # macOS and Linux: the hosts load the bundle folder itself (the .so inside it has no plugin
+        # extension BatchHostSession accepts)
 
     return plugin_path
 
@@ -252,6 +250,7 @@ class BatchHostSession:
         note_duration: float = 2.0,
         tail_duration: float = 1.0,
         disable_s2_clips: bool = True,
+        fresh_instance_per_preset: bool = False,
     ) -> None:
         self.synth_kind = synth_kind
         self.plugin_path = resolve_vst3_path(plugin_path)
@@ -270,6 +269,12 @@ class BatchHostSession:
         self._pb_pd0: bytes = b""
         self._s2_cache_key: str = ""
         self._s2_cache_blob: bytes = b""
+        # Serum carries state from one preset to the next inside one plugin instance, so a preset's
+        # sound depended on what the worker rendered before it. With this on, every preset after the
+        # first gets a new instance (the notes of one preset still share one).
+        self.fresh_instance_per_preset = bool(fresh_instance_per_preset)
+        self.broken = False
+        self._instance_preset: str | None = None
         self._init_session()
 
     def _init_session(self) -> None:
@@ -284,7 +289,7 @@ class BatchHostSession:
             self._engine = dd.RenderEngine(self.sample_rate, 512)
             self._synth = self._engine.make_plugin_processor("serum2", str(load_path))
             self._engine.load_graph([(self._synth, [])])
-        elif ext in (".dll", ".vst"):
+        elif ext in (".dll", ".vst", ".so"):
             import dawdreamer as dd
 
             self._mode = "dawdreamer_vst2"
@@ -303,8 +308,25 @@ class BatchHostSession:
         else:
             raise ValueError(f"Unsupported plugin file extension: {self.plugin_path}")
 
+    def _new_instance(self) -> None:
+        """Replace the plugin instance. The old one goes first: Serum 1 keeps its state in the DLL,
+        which only unloads once no instance is left."""
+        self._synth = None
+        self._engine = None
+        self._pb_plugin = None
+        gc.collect()
+        try:
+            self._init_session()
+        except Exception as exc:
+            self.broken = True
+            raise HostBrokenError(f"{self.synth_kind} did not load again: {exc}") from exc
+
     def load_preset(self, preset_path: Path) -> None:
         """Load a preset into the running host."""
+        if self.fresh_instance_per_preset:
+            if self._instance_preset is not None and self._instance_preset != str(preset_path):
+                self._new_instance()
+            self._instance_preset = str(preset_path)
         ext = preset_path.suffix.lower()
         if self._mode == "dawdreamer_vst2":
             if str(preset_path).isascii():
@@ -463,11 +485,19 @@ class BatchHostSession:
         Returns (preview_mid_path, preview_low_path, fingerprints [n_anchors, FEATURE_DIM],
                  clips [n_anchors, 22050], anchor_notes, clap_waveform).
         """
-        from src.embedder import preprocess_clap_waveform
-        from src.features import ANCHOR_NOTE_SEC, ANCHOR_NOTES, ANCHOR_TAIL_SEC, fingerprint, spectrogram, to_mono_feature_sr
+        from src.clap_audio import preprocess_clap_waveform
+        from src.features import (
+            ANCHOR_NOTE_SEC,
+            ANCHOR_NOTES,
+            ANCHOR_TAIL_SEC,
+            RENDER_NOTES,
+            fingerprint,
+            spectrogram,
+            to_mono_feature_sr,
+        )
         from src.timbre import align_and_pad_clip
 
-        notes = list(ANCHOR_NOTES)
+        notes = list(RENDER_NOTES)
         if self.note_midi not in notes:
             notes.append(self.note_midi)
         if output_low_preview is not None and PREVIEW_LOW_MIDI not in notes:
@@ -482,9 +512,9 @@ class BatchHostSession:
         fallback_proc: np.ndarray | None = None
         fallback_dist: int = 10**9
 
-        def _render_pass(settle_sec: float = 0.0) -> None:
+        def _render_pass(pass_notes: list[int], settle_sec: float = 0.0) -> None:
             nonlocal wet_ok, written_low, clap_proc, fallback_proc, fallback_dist
-            for n in notes:
+            for n in pass_notes:
                 self.load_preset(preset_path)
                 if settle_sec > 0.0:
                     time.sleep(settle_sec)
@@ -516,10 +546,16 @@ class BatchHostSession:
                     clips.append(align_and_pad_clip(mono))
                     used_notes.append(int(n))
 
-        _render_pass(settle_sec=0.0)
+        _render_pass(notes)
         if not feats and self._mode == "dawdreamer_serum2":
             # Serum 2 multisample/drum-kit patches can load sample assets asynchronously on load_state()
-            _render_pass(settle_sec=0.2)
+            _render_pass(notes, settle_sec=0.2)
+        if len(used_notes) < len(RENDER_NOTES):
+            # Silent on some octaves (keysplit, drum kit, narrow range): the notes in between may sound
+            settle = 0.2 if not feats and self._mode == "dawdreamer_serum2" else 0.0
+            _render_pass([n for n in ANCHOR_NOTES if n not in notes], settle_sec=settle)
+            order = sorted(range(len(used_notes)), key=used_notes.__getitem__)
+            used_notes, feats, clips = ([seq[i] for i in order] for seq in (used_notes, feats, clips))
 
         if not feats:
             raise SilentRenderError(f"Rendered audio is silent across all notes for {preset_path.name}")
