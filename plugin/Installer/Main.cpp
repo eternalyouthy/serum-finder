@@ -2201,18 +2201,27 @@ public:
     {
         const auto& p = paletteOf(*this);
         const juce::StringArray names { tr("Setup"), tr("Install & index"), tr("Done") };
-        const float w = (float) getWidth() / names.size();
+        // The first step starts at the left edge, the last one ends at the right edge, and the
+        // lines between them are equally long, whatever the language.
+        constexpr float labelX = 30.0f;  // circle (24) + gap
+        juce::Array<float> widths;
+        float used = 0.0f;
         for (int i = 0; i < names.size(); ++i)
         {
-            const float cx = w * i + 16.0f;
+            widths.add(std::ceil(labelX + juce::GlyphArrangement::getStringWidth(uiFont(14.0f, i == step), names[i])) + 1.0f);
+            used += widths[i];
+        }
+        const float gap = juce::jmax(0.0f, ((float) getWidth() - used) / (float) (names.size() - 1));
+        float x = 0.0f;
+        for (int i = 0; i < names.size(); ++i)
+        {
+            const float cx = x + 12.0f;
             const float cy = getHeight() * 0.5f;
             const bool done = i < step, active = i == step;
             if (i > 0)
             {
-                const float prevCx = w * (i - 1) + 16.0f;
-                const float lineStart = prevCx + 18.0f + uiFont(14.0f, i - 1 == step).getStringWidthFloat(names[i - 1]) + 12.0f;
                 g.setColour(i <= step ? p.accent : p.border);
-                g.fillRoundedRectangle(lineStart, cy - 1.0f, juce::jmax(0.0f, cx - 20.0f - lineStart), 2.0f, 1.0f);
+                g.fillRoundedRectangle(x - gap + 12.0f, cy - 1.0f, juce::jmax(0.0f, gap - 24.0f), 2.0f, 1.0f);
             }
             g.setColour(done ? p.success : (active ? p.accent : p.surfaceAlt));
             g.fillEllipse(cx - 12.0f, cy - 12.0f, 24.0f, 24.0f);
@@ -2233,7 +2242,8 @@ public:
             }
             g.setColour(active ? p.text : p.muted);
             g.setFont(uiFont(14.0f, active));
-            g.drawText(names[i], juce::Rectangle<float>(cx + 18.0f, 0.0f, w - 40.0f, (float) getHeight()), juce::Justification::centredLeft);
+            g.drawText(names[i], juce::Rectangle<float>(x + labelX, 0.0f, widths[i] - labelX, (float) getHeight()), juce::Justification::centredLeft, false);
+            x += widths[i] + gap;
         }
     }
 
