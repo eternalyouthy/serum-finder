@@ -77,6 +77,7 @@ _EMBED_MIN_PRESETS = 32  # the background embedding starts at this many rendered
 _EMBED_MAX_WAIT_SEC = 20.0  # ... or after this time
 _MAX_RENDERED_BACKLOG = 1500  # ~1 MB of audio each waits on disk: past this, rendering waits
 _WORKERS_LOG_INTERVAL_SEC = 20.0
+_SCAN_COMMIT_ROWS = 5000  # rows a folder scan writes in one transaction (~0.5 s)
 # Set (in the DB) from the moment new presets are embedded until an export has published them
 _EXPORT_PENDING_META_KEY = "export_pending"
 # Seconds one preset takes in a render worker (start-up included), measured per synth on this PC and
@@ -289,6 +290,14 @@ def _effective_synth(preset_path: Path) -> str:
     return "serum2" if preset_path.suffix.lower() == ".serumpreset" else "serum1"
 
 
+_INSERT_PRESET_SQL = """
+INSERT OR IGNORE INTO presets
+(preset_path, preset_name, synth, library_name, extension, preview_wav, preview_low_wav,
+ anchor_wavs, anchor_notes, embedding_count, status, error, file_mtime, file_size, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, '[]', '[]', 1, 'pending', '', ?, ?, ?)
+"""
+
+
 class PresetIndexer:
     """Resumable SQLite-backed preset scanner, crash-isolated renderer, and CLAP indexer."""
 
@@ -311,6 +320,7 @@ class PresetIndexer:
         self._running_workers = 1  # render workers running side by side right now
         self._crashed_preset_ids: set[int] = set()  # got their one retry in a new worker in this run
         self._started_synths: set[str] = set()
+        self._left_out_synths: set[str] = set()  # do not start: not rendered any more in this run
         self.follow_config_path: Path | None = None  # config.json to re-read while a run is going
         self._followed_stamp: tuple[int, int] | None = None
         self._render_sec: dict[str, collections.deque[float]] = {}  # synth -> recent seconds per preset
@@ -576,7 +586,12 @@ class PresetIndexer:
             return dict(counts)
 
     def scan_libraries(self) -> int:
-        """Scan configured libraries: add new presets, detect edits/renames, and prune deleted files."""
+        """Scan configured libraries: add new presets, detect edits/renames, and prune deleted files.
+
+        The folders are read first and the DB is written after that, in short transactions: the
+        render workers' results need the same write lock and fail after waiting 30 s for it, and a
+        big folder or a network drive takes longer than that to read.
+        """
         now = time.time()
         inserted = 0
         modified = 0
@@ -587,7 +602,10 @@ class PresetIndexer:
         accessible_entries = [e for e in entries if e[3]]  # root_is_dir == True
         accessible_prefixes = [e[0] for e in accessible_entries]
 
-        with self._connect() as conn:
+        inserts: list[tuple[Any, ...]] = []
+        updates: list[tuple[str, tuple[Any, ...]]] = []
+
+        with self._connect_readonly() as conn:
             existing_rows = conn.execute(
                 """
                 SELECT id, preset_path, library_name, status, file_hash,
@@ -595,105 +613,100 @@ class PresetIndexer:
                 FROM presets
                 """
             ).fetchall()
-            existing_by_key: dict[str, sqlite3.Row] = {
-                norm_path_key(str(r["preset_path"])): r for r in existing_rows
-            }
-            seen_keys: set[str] = set()
-            stale_files: list[Path] = []
+        existing_by_key: dict[str, sqlite3.Row] = {
+            norm_path_key(str(r["preset_path"])): r for r in existing_rows
+        }
+        seen_keys: set[str] = set()
+        stale_files: list[Path] = []
 
-            for _prefix, lib_root, _lib_name, _is_dir in accessible_entries:
-                for path in sorted(lib_root.rglob("*")):
-                    if not path.is_file():
-                        continue
-                    ext_lower = path.suffix.lower()
-                    if ext_lower not in SUPPORTED_EXTENSIONS or _is_apple_double(path):
-                        continue
-                    try:
-                        resolved_path = path.resolve()
-                        st = resolved_path.stat()
-                    except OSError:
-                        continue
-                    resolved = str(resolved_path)
-                    norm_key = norm_path_key(resolved)
-                    if norm_key in seen_keys:
-                        continue
-                    seen_keys.add(norm_key)
+        for _prefix, lib_root, _lib_name, _is_dir in accessible_entries:
+            for path in sorted(lib_root.rglob("*")):
+                if not path.is_file():
+                    continue
+                ext_lower = path.suffix.lower()
+                if ext_lower not in SUPPORTED_EXTENSIONS or _is_apple_double(path):
+                    continue
+                try:
+                    resolved_path = path.resolve()
+                    st = resolved_path.stat()
+                except OSError:
+                    continue
+                resolved = str(resolved_path)
+                norm_key = norm_path_key(resolved)
+                if norm_key in seen_keys:
+                    continue
+                seen_keys.add(norm_key)
 
-                    matched = self._match_library_entry(resolved, entries)
-                    eff_lib_name = matched[2] if matched is not None else _lib_name
-                    file_mtime = float(st.st_mtime)
-                    file_size = int(st.st_size)
+                matched = self._match_library_entry(resolved, entries)
+                eff_lib_name = matched[2] if matched is not None else _lib_name
+                file_mtime = float(st.st_mtime)
+                file_size = int(st.st_size)
 
-                    prev = existing_by_key.get(norm_key)
-                    if prev is None:
-                        preview_wav = str(_preview_path_for(self.config.cache_dir, resolved_path))
-                        preview_low_wav = str(_preview_low_path_for(self.config.cache_dir, resolved_path))
-                        synth = _effective_synth(resolved_path)
-                        cur = conn.execute(
-                            """
-                            INSERT OR IGNORE INTO presets
-                            (preset_path, preset_name, synth, library_name, extension, preview_wav, preview_low_wav,
-                             anchor_wavs, anchor_notes, embedding_count, status, error, file_mtime, file_size, updated_at)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, '[]', '[]', 1, 'pending', '', ?, ?, ?)
-                            """,
-                            (
-                                resolved,
-                                resolved_path.stem,
-                                synth,
-                                eff_lib_name,
-                                resolved_path.suffix,
-                                preview_wav,
-                                preview_low_wav,
-                                file_mtime,
-                                file_size,
-                                now,
-                            ),
+                prev = existing_by_key.get(norm_key)
+                if prev is None:
+                    preview_wav = str(_preview_path_for(self.config.cache_dir, resolved_path))
+                    preview_low_wav = str(_preview_low_path_for(self.config.cache_dir, resolved_path))
+                    synth = _effective_synth(resolved_path)
+                    inserts.append(
+                        (
+                            resolved,
+                            resolved_path.stem,
+                            synth,
+                            eff_lib_name,
+                            resolved_path.suffix,
+                            preview_wav,
+                            preview_low_wav,
+                            file_mtime,
+                            file_size,
+                            now,
                         )
-                        if cur.rowcount > 0:
-                            inserted += 1
-                        continue
+                    )
+                    continue
 
-                    row_id = int(prev["id"])
-                    if str(prev["library_name"]) != eff_lib_name:
-                        conn.execute(
+                row_id = int(prev["id"])
+                if str(prev["library_name"]) != eff_lib_name:
+                    updates.append(
+                        (
                             "UPDATE presets SET library_name = ?, updated_at = ? WHERE id = ?",
                             (eff_lib_name, now, row_id),
                         )
-                        renamed += 1
+                    )
+                    renamed += 1
 
-                    old_size = int(prev["file_size"]) if prev["file_size"] is not None else -1
-                    old_mtime = float(prev["file_mtime"] or 0.0)
-                    old_hash = str(prev["file_hash"] or "")
-                    row_status = str(prev["status"])
+                old_size = int(prev["file_size"]) if prev["file_size"] is not None else -1
+                old_mtime = float(prev["file_mtime"] or 0.0)
+                old_hash = str(prev["file_hash"] or "")
+                row_status = str(prev["status"])
 
-                    file_changed = False
-                    stat_update_needed = False
-                    if old_size >= 0:
-                        if old_size != file_size or abs(old_mtime - file_mtime) > 1e-3:
-                            stat_update_needed = True
-                            try:
-                                new_hash = hashlib.sha256(resolved_path.read_bytes()).hexdigest()
-                            except OSError:
-                                new_hash = ""
-                            if not old_hash or (new_hash and new_hash != old_hash):
-                                file_changed = True
-                    else:
-                        # First scan after adding file_mtime/file_size columns: verify existing
-                        # indexed rows against stored file_hash once without invalidating unchanged ones.
+                file_changed = False
+                stat_update_needed = False
+                if old_size >= 0:
+                    if old_size != file_size or abs(old_mtime - file_mtime) > 1e-3:
                         stat_update_needed = True
-                        if old_hash and row_status == "indexed":
-                            try:
-                                new_hash = hashlib.sha256(resolved_path.read_bytes()).hexdigest()
-                            except OSError:
-                                new_hash = old_hash
-                            if new_hash != old_hash:
-                                file_changed = True
+                        try:
+                            new_hash = hashlib.sha256(resolved_path.read_bytes()).hexdigest()
+                        except OSError:
+                            new_hash = ""
+                        if not old_hash or (new_hash and new_hash != old_hash):
+                            file_changed = True
+                else:
+                    # First scan after adding file_mtime/file_size columns: verify existing
+                    # indexed rows against stored file_hash once without invalidating unchanged ones.
+                    stat_update_needed = True
+                    if old_hash and row_status == "indexed":
+                        try:
+                            new_hash = hashlib.sha256(resolved_path.read_bytes()).hexdigest()
+                        except OSError:
+                            new_hash = old_hash
+                        if new_hash != old_hash:
+                            file_changed = True
 
-                    if file_changed:
-                        for ap in json.loads(str(prev["anchor_wavs"] or "[]")):
-                            if str(ap).endswith(".npz"):
-                                stale_files.append(Path(str(ap)))
-                        conn.execute(
+                if file_changed:
+                    for ap in json.loads(str(prev["anchor_wavs"] or "[]")):
+                        if str(ap).endswith(".npz"):
+                            stale_files.append(Path(str(ap)))
+                    updates.append(
+                        (
                             """
                             UPDATE presets
                             SET status = 'pending', embedding = NULL, fingerprints = NULL, timbre_embs = NULL,
@@ -703,41 +716,52 @@ class PresetIndexer:
                             """,
                             (file_mtime, file_size, now, row_id),
                         )
-                        modified += 1
-                    elif stat_update_needed:
-                        conn.execute(
+                    )
+                    modified += 1
+                elif stat_update_needed:
+                    updates.append(
+                        (
                             "UPDATE presets SET file_mtime = ?, file_size = ? WHERE id = ?",
                             (file_mtime, file_size, row_id),
                         )
+                    )
 
-            cache_prefix = norm_path_key(str(self.config.cache_dir.resolve()))
-            if not cache_prefix.endswith(os.sep):
-                cache_prefix += os.sep
+        cache_prefix = norm_path_key(str(self.config.cache_dir.resolve()))
+        if not cache_prefix.endswith(os.sep):
+            cache_prefix += os.sep
 
-            for norm_key, prev in existing_by_key.items():
-                if norm_key in seen_keys:
-                    continue
-                preset_path_str = str(prev["preset_path"])
-                if not self._in_library_prefixes(preset_path_str, accessible_prefixes):
-                    continue
-                if os.path.isfile(preset_path_str):
-                    continue
-                conn.execute("DELETE FROM presets WHERE id = ?", (int(prev["id"]),))
-                removed += 1
-                for ap in json.loads(str(prev["anchor_wavs"] or "[]")):
-                    if str(ap).endswith(".npz"):
-                        stale_files.append(Path(str(ap)))
-                for p_col in ("preview_wav", "preview_low_wav"):
-                    preview_str = str(prev[p_col] or "")
-                    if preview_str:
-                        norm_prev = norm_path_key(preview_str)
-                        if norm_prev.startswith(cache_prefix):
-                            p_obj = Path(preview_str)
-                            stale_files.append(p_obj)
-                            if p_obj.suffix.lower() == ".mp3":
-                                stale_files.append(p_obj.with_suffix(".wav"))
+        for norm_key, prev in existing_by_key.items():
+            if norm_key in seen_keys:
+                continue
+            preset_path_str = str(prev["preset_path"])
+            if not self._in_library_prefixes(preset_path_str, accessible_prefixes):
+                continue
+            if os.path.isfile(preset_path_str):
+                continue
+            updates.append(("DELETE FROM presets WHERE id = ?", (int(prev["id"]),)))
+            removed += 1
+            for ap in json.loads(str(prev["anchor_wavs"] or "[]")):
+                if str(ap).endswith(".npz"):
+                    stale_files.append(Path(str(ap)))
+            for p_col in ("preview_wav", "preview_low_wav"):
+                preview_str = str(prev[p_col] or "")
+                if preview_str:
+                    norm_prev = norm_path_key(preview_str)
+                    if norm_prev.startswith(cache_prefix):
+                        p_obj = Path(preview_str)
+                        stale_files.append(p_obj)
+                        if p_obj.suffix.lower() == ".mp3":
+                            stale_files.append(p_obj.with_suffix(".wav"))
 
-            conn.commit()
+        writes = [(_INSERT_PRESET_SQL, row) for row in inserts] + updates
+        for start in range(0, len(writes), _SCAN_COMMIT_ROWS):
+            if start:
+                time.sleep(0.15)  # SQLite looks for the lock every 0.1 s: let a waiting worker have it
+            with self._connect() as conn:
+                for sql, params in writes[start : start + _SCAN_COMMIT_ROWS]:
+                    changed = conn.execute(sql, params).rowcount
+                    if sql is _INSERT_PRESET_SQL:
+                        inserted += max(0, changed)
 
         for sf_path in stale_files:
             try:
@@ -1436,6 +1460,8 @@ class PresetIndexer:
         for synth_kind, (left, done) in dict(self._synth_counts).items():
             times = sorted(self._render_sec.get(synth_kind, ()))
             seconds = times[len(times) // 2] if times else _RENDER_SEC_DEFAULT.get(synth_kind, 5.0)
+            if synth_kind in self._left_out_synths:
+                left = 0  # they stay pending, but this run does not get to them
             measured = measured and (bool(times) or left == 0)
             work[synth_kind] = [left, done, round(seconds, 3), round(self._planned_workers.get(synth_kind, 1.0), 2)]
         self._eta.update(work, measured)
@@ -1487,14 +1513,18 @@ class PresetIndexer:
         if not compute_full and n_anc > _HUB_MIDRUN_MAX_ANCHORS:
             return (self._carry_hub_mean(anchor_keys()) if anchor_keys is not None else zeros), None
 
+        # The stop signal is looked at whether or not anyone listens to the progress
         report: Callable[[int, int], None] | None = None
-        if progress_cb is not None and n_anc > _HUB_MIDRUN_MAX_ANCHORS:
-            counts = self.get_counts()
+        show = progress_cb is not None and n_anc > _HUB_MIDRUN_MAX_ANCHORS
+        if show or stop_event is not None:
+            counts = self.get_counts() if show else {}
             last_pct = [-1]
 
             def report(done: int, total: int) -> None:
                 if stop_event is not None and stop_event.is_set():
                     raise _ExportCancelled()
+                if not show:
+                    return
                 pct = done * 100 // max(1, total)
                 if pct >= last_pct[0] + 5 or done >= total:
                     last_pct[0] = pct
@@ -1942,6 +1972,7 @@ class PresetIndexer:
                     self.scan_libraries()
                     state.dirty = True
                     start_failures.clear()
+                    self._left_out_synths.clear()
                     busy = {int(it["id"]) for c in running.values() for it in c.items}
                     queue = self._build_queue(busy, None if limit is None else sum(len(i) for _s, i in queue), progress_cb)
 
@@ -2059,6 +2090,7 @@ class PresetIndexer:
                         if start_failures[synth] == allowed:
                             left = sum(len(i) for s, i in queue if s == synth) + len(chunk.items)
                             queue = collections.deque(c for c in queue if c[0] != synth)
+                            self._left_out_synths.add(synth)
                             if progress_cb:
                                 progress_cb(
                                     {
@@ -2155,6 +2187,7 @@ class PresetIndexer:
         """Scan libraries, render pending presets in isolated workers, embed, and export the index."""
         self._crashed_preset_ids.clear()
         self._started_synths.clear()
+        self._left_out_synths.clear()
         self._planned_workers.clear()
         self._eta = IndexEta()
         if progress_cb is not None:
@@ -2235,7 +2268,11 @@ class PresetIndexer:
 
 
 class IndexLock:
-    """One indexer per index: Setup and the plugin's backend each start their own process."""
+    """One indexer per index: Setup and the plugin's backend each start their own process.
+
+    The backend also takes it for its own quick exports (server.py): two processes replacing the
+    index files at once would leave a mix of both.
+    """
 
     def __init__(self, index_dir: Path) -> None:
         self.path = index_dir / "indexer.lock"
@@ -2319,7 +2356,8 @@ def main() -> int:
 
     cfg = load_config()
     index_lock = IndexLock(cfg.index_dir)
-    if not args.export_only and not index_lock.acquire(wait_sec=10.0):
+    # The backend holds it for a quick export: ~7 s for 15k presets, more on a slow PC
+    if not args.export_only and not index_lock.acquire(wait_sec=30.0):
         msg = "Another indexing run is already using this index (the plugin or Setup). Stop it first."
         print(json.dumps({"log": msg}, ensure_ascii=True) if args.json_progress else msg, flush=True)
         print(msg, file=sys.stderr, flush=True)

@@ -3,6 +3,7 @@
 #include <JuceHeader.h>
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include "BackendClient.h"
 #include "PluginProcessor.h"
 #include "SFTheme.h"
@@ -267,6 +268,14 @@ private:
     bool paused { false };
 };
 
+// Every save sends the whole folder list from its own thread. One at a time, and a list that is no
+// longer the newest is not sent: an old one arriving last would undo the newest click.
+struct ConfigSaves
+{
+    std::mutex sending;
+    std::atomic<int> newest { 0 };
+};
+
 class SerumFinderAudioProcessorEditor : public juce::AudioProcessorEditor,
                                         public juce::FileDragAndDropTarget,
                                         public juce::DragAndDropContainer,
@@ -429,6 +438,7 @@ private:
     std::shared_ptr<std::atomic<bool>> healthBusy { std::make_shared<std::atomic<bool>>(false) };
     std::shared_ptr<std::atomic<bool>> pollBusy { std::make_shared<std::atomic<bool>>(false) };
     std::shared_ptr<std::atomic<bool>> restartBusy { std::make_shared<std::atomic<bool>>(false) };
+    std::shared_ptr<ConfigSaves> configSaves { std::make_shared<ConfigSaves>() };
     sf::LookAndFeel lookAndFeel;  // declared before every child component, destroyed after them
     sf::ThemeToggle themeToggle;
     sf::InfoButton infoButton;  // opens the About panel, like the logo

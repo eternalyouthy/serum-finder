@@ -2,7 +2,7 @@
 
 Render workers need only this part of the CLAP code. It lives apart from src.embedder because that
 module imports torch and transformers: about 10 s and 0.8 GB for every worker, and a new worker
-starts every few presets. Never import torch or transformers here (tests/test_worker_imports.py).
+starts every few presets. Never import torch or transformers here (test_worker_does_not_load_torch).
 """
 
 from __future__ import annotations

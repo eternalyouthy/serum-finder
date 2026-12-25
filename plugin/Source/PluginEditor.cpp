@@ -4095,12 +4095,16 @@ void SerumFinderAudioProcessorEditor::saveConfigAsync()
 
     juce::var payload(root);
     juce::Component::SafePointer<SerumFinderAudioProcessorEditor> safeThis(this);
-    juce::Thread::launch([safeThis, aliveFlag = alive, client = backend, payload] {
+    juce::Thread::launch([safeThis, aliveFlag = alive, client = backend, payload, saves = configSaves,
+                          seq = ++configSaves->newest] {
         if (!aliveFlag->load(std::memory_order_acquire))
             return;
         client->ensureBackendStarted();
         juce::String err;
-        bool ok = client->saveConfig(payload, err);
+        const std::lock_guard<std::mutex> oneAtATime(saves->sending);
+        if (seq != saves->newest.load())
+            return;  // a newer save has the whole list
+        const bool ok = client->saveConfig(payload, err);
         juce::MessageManager::callAsync([safeThis, ok, err] {
             if (safeThis == nullptr)
                 return;
@@ -4148,12 +4152,19 @@ void SerumFinderAudioProcessorEditor::startIndexingAsync()
     isIndexing = true;
     updateIndexButtons();
     juce::Component::SafePointer<SerumFinderAudioProcessorEditor> safeThis(this);
-    juce::Thread::launch([safeThis, aliveFlag = alive, client = backend, payload, retryFailed] {
+    juce::Thread::launch([safeThis, aliveFlag = alive, client = backend, payload, retryFailed, saves = configSaves,
+                          seq = ++configSaves->newest] {
         if (!aliveFlag->load(std::memory_order_acquire))
             return;
         client->ensureBackendStarted();
         juce::String err;
-        const bool ok = client->saveConfig(payload, err) && client->startIndexing(retryFailed, err);
+        bool ok = true;
+        {
+            const std::lock_guard<std::mutex> oneAtATime(saves->sending);
+            if (seq == saves->newest.load())  // else a newer save follows; the running indexer takes it over
+                ok = client->saveConfig(payload, err);
+        }
+        ok = ok && client->startIndexing(retryFailed, err);
         juce::MessageManager::callAsync([safeThis, ok, err] {
             if (safeThis == nullptr)
                 return;

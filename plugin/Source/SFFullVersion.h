@@ -48,8 +48,15 @@ public:
 
     void searchSucceeded() { add("searches", 1); }
 
-    bool isDue(juce::int64 nowMs) const
+    // Reads the file at most every 30 s (open_seconds is written no more often): an open, idle window
+    // asks every second, on the message thread.
+    bool isDue(juce::int64 nowMs)
     {
+        const auto tick = juce::Time::getMillisecondCounter();
+        if (checked && tick - lastCheckMs < 30000)
+            return false;
+        checked = true;
+        lastCheckMs = tick;
         const auto s = load();
         const auto shown = (juce::int64) s["shown_at_ms"];
         // A time in the future means the clock was set back: do not wait for it.
@@ -109,6 +116,8 @@ private:
 
     juce::File file;
     juce::uint32 lastTickMs { 0 };
+    juce::uint32 lastCheckMs { 0 };
+    bool checked { false };
     int unsavedMs { 0 };
     bool ticking { false };
 };

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -223,6 +224,28 @@ class TestMissingAndBrokenSynths(unittest.TestCase):
             self.assertEqual(run.counts["pending"], 40)
             self.assertEqual(sum("does not start" in m for m in run.logs), 1)
 
+    def test_a_synth_left_out_is_not_in_the_time_left(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            idx = _indexer(Path(td), serum1=60, serum2=20, workers=1)
+            infos: list[dict[str, Any]] = []
+
+            def render(synth: str, items: list[dict[str, Any]], _stop: Any, cb: Any) -> None:
+                if synth == "serum1":
+                    raise indexer_mod._HostStartError("no licence")
+                for it in items:
+                    idx._update_row(it["id"], "failed", error="x")
+                    cb({**idx.get_counts(), "log": "rendered"})
+
+            with (
+                mock.patch.object(idx, "_run_render_batch", side_effect=render),
+                mock.patch.object(cfg_mod, "available_memory_bytes", return_value=64 * GB),
+                mock.patch.object(indexer_mod, "read_indexing_speed", return_value="high"),
+            ):
+                idx.run(progress_cb=infos.append)
+            after = [i for i in infos if i.get("log") == "rendered"]
+            self.assertEqual({i["eta_work"]["serum1"][0] for i in after}, {0})
+            self.assertEqual(after[-1]["pending"], 60)  # still shown as waiting
+
     def test_deferred_presets_are_rendered_alone_at_the_end(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             idx = _indexer(Path(td), serum1=6, workers=3, chunk=2)
@@ -279,6 +302,80 @@ class TestTimeLeft(unittest.TestCase):
                 self.assertGreater(idx._planned_workers["serum1"], 7.5)
                 idx._plan_workers("serum1", 1)
                 self.assertLess(idx._planned_workers["serum1"], 1.1)
+
+
+class TestScanBesideWorkers(unittest.TestCase):
+    def test_workers_can_write_while_the_folders_are_read(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            idx = _indexer(Path(td), serum1=5)
+            idx.scan_libraries()
+            lib = idx.config.preset_libraries[0].path
+            (lib / "A000.fxp").unlink()
+            (lib / "A001.fxp").write_bytes(b"changed on disk")
+            for i in range(3):
+                (lib / f"New{i}.fxp").write_bytes(b"n")
+            real = PresetIndexer._match_library_entry
+            blocked: list[str] = []
+
+            def slow_disk(path: str, entries: Any) -> Any:
+                conn = sqlite3.connect(str(idx.db_path), timeout=0.0)
+                try:
+                    conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('probe', '1')")
+                    conn.commit()
+                except sqlite3.OperationalError:
+                    blocked.append(path)
+                finally:
+                    conn.close()
+                return real(path, entries)
+
+            with (
+                mock.patch.object(idx, "_match_library_entry", side_effect=slow_disk),
+                mock.patch.object(indexer_mod, "_SCAN_COMMIT_ROWS", 2),
+            ):
+                self.assertEqual(idx.scan_libraries(), 3)
+            self.assertEqual(blocked, [])
+            self.assertEqual(idx._last_scan_stats, {"added": 3, "modified": 1, "removed": 1, "renamed": 0})
+            self.assertEqual(len(_rows(idx)), 7)
+
+
+class TestBackendExportBesideSetup(unittest.TestCase):
+    """The backend must not write the index files while Setup's indexer owns the index."""
+
+    def test_refresh_waits_for_the_index_lock(self) -> None:
+        import server as srv
+
+        with tempfile.TemporaryDirectory() as td:
+            idx = _indexer(Path(td), serum1=1)
+            exports: list[dict[str, Any]] = []
+            fake = mock.Mock()
+            fake.export_index.side_effect = lambda **kw: exports.append(kw)
+            lock = indexer_mod.IndexLock(idx.config.index_dir)
+            self.assertTrue(lock.acquire())
+            try:
+                with (
+                    mock.patch.object(srv, "_config", idx.config),
+                    mock.patch.object(srv, "_search_engine", mock.Mock()),
+                    mock.patch.object(srv, "PresetIndexer", return_value=fake),
+                    mock.patch.object(srv, "_REFRESH_RETRY_SEC", 0.05, create=True),
+                ):
+                    with srv._refresh_cond:
+                        gen = srv._request_refresh_locked(statistics=True)
+                        thread = srv._refresh_thread
+                    time.sleep(0.5)
+                    self.assertEqual(exports, [])
+                    lock.release()
+                    assert thread is not None
+                    thread.join(timeout=10.0)
+                    self.assertFalse(thread.is_alive())
+                    self.assertGreaterEqual(srv._refresh_completed_gen, gen)
+                    self.assertEqual(len(exports), 2)  # quick, then with the statistics
+                    stop = exports[1]["stop_event"]
+                    self.assertFalse(stop.is_set())
+                    self.assertTrue(lock.acquire())  # the refresh gave it back: Setup can start ...
+                    time.sleep(srv._LOCK_PROBE_SEC + 0.05)
+                    self.assertTrue(stop.is_set())  # ... and the statistics give way to it
+            finally:
+                lock.release()
 
 
 class TestExports(unittest.TestCase):

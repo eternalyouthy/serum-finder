@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -121,6 +122,23 @@ class TestHubStatsAtExport(unittest.TestCase):
                 idx.export_index(compute_hub_stats=False)
             np.testing.assert_array_equal(np.load(str(idx.config.index_dir / "hub_mean.npy")), np.zeros(6))
             self.assertIsNone(idx._get_meta(indexer_mod._HUB_META_KEY))
+
+    def test_stop_signal_works_without_a_progress_callback(self) -> None:
+        # The backend passes only the signal: the pass must still end within one block of rows
+        with tempfile.TemporaryDirectory() as td:
+            idx = self._indexer(Path(td), 4)
+            asked: list[int] = []
+
+            class _StopAtSecondCheck:
+                def is_set(self) -> bool:
+                    asked.append(1)
+                    return len(asked) >= 2
+
+            with mock.patch.object(indexer_mod, "_HUB_CHUNK_ROWS", 1), self.assertRaises(indexer_mod._ExportCancelled):
+                idx.export_index(stop_event=_StopAtSecondCheck())
+            self.assertEqual(len(asked), 2)
+            self.assertFalse((idx.config.index_dir / "metadata.json").exists())
+            self.assertEqual(idx.export_index(stop_event=threading.Event()), 4)
 
     def test_memory_error_retries_smaller_then_falls_back(self) -> None:
         with tempfile.TemporaryDirectory() as td:

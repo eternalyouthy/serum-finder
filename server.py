@@ -220,7 +220,7 @@ from config import (
 from src.embedder import AudioTooLongError, ClapEmbedder, InvalidAudioError
 from src.index_eta import IndexEta
 from src.index_job import run_index_job
-from src.indexer import _EXPORT_PENDING_META_KEY, PresetIndexer, _ExportCancelled
+from src.indexer import _EXPORT_PENDING_META_KEY, IndexLock, PresetIndexer, _ExportCancelled
 from src.search import (
     MAX_TOP_K,
     VALID_SYNTH_FILTERS,
@@ -233,6 +233,8 @@ from src.timbre import TimbreEmbedder
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB
 _UPLOAD_CHUNK_BYTES = 1024 * 1024  # 1 MB
 _CONFIG_REFRESH_WAIT_SEC = 2.5
+_REFRESH_RETRY_SEC = 2.0  # Setup is indexing: look again this often whether it is done
+_LOCK_PROBE_SEC = 1.0
 
 _state_lock = threading.Lock()
 _export_lock = threading.Lock()
@@ -430,13 +432,27 @@ def _validate_search_params(
 
 
 class _YieldToNewerWork:
-    """Stop signal for the search statistics: indexing started, or the folders changed again."""
+    """Stop signal for the search statistics: indexing started (here or in Setup), or the folders
+    changed again."""
 
-    def __init__(self, gen: int) -> None:
+    def __init__(self, gen: int, index_dir: Path) -> None:
         self._gen = gen
+        self._index_dir = index_dir
+        self._probed = _time.monotonic()
 
     def is_set(self) -> bool:
-        return bool(_index_status["running"]) or _refresh_gen != self._gen
+        if _index_status["running"] or _refresh_gen != self._gen:
+            return True
+        # The statistics take minutes, so they do not hold the index lock: Setup would give up on it
+        now = _time.monotonic()
+        if now - self._probed < _LOCK_PROBE_SEC:
+            return False
+        self._probed = now
+        lock = IndexLock(self._index_dir)
+        if not lock.acquire():
+            return True
+        lock.release()
+        return False
 
 
 def _request_refresh_locked(statistics: bool) -> int:
@@ -485,29 +501,45 @@ def _refresh_worker() -> None:
                     _refresh_cond.notify_all()
                     return
 
+            setup_is_indexing = False
             with _export_lock:
                 with _state_lock:
                     indexing_now = bool(_index_status["running"])
                     cfg_snapshot = _config
                 if not indexing_now and (cfg_snapshot.index_dir / "presets.db").is_file():
+                    index_lock = IndexLock(cfg_snapshot.index_dir)
                     try:
-                        indexer = PresetIndexer(config=cfg_snapshot, embedder=_embedder, timbre=_timbre)
-                        # The quick export makes the change visible; the statistics can take minutes
-                        indexer.export_index(compute_hub_stats=False)
-                        _search_engine.reload_if_needed()
-                        with _refresh_cond:
-                            _refresh_completed_gen = max(_refresh_completed_gen, target_gen)
-                            _refresh_cond.notify_all()
-                        if statistics:
-                            indexer.export_index(stop_event=_YieldToNewerWork(target_gen))
+                        if index_lock.acquire():
+                            indexer = PresetIndexer(config=cfg_snapshot, embedder=_embedder, timbre=_timbre)
+                            # The quick export makes the change visible; the statistics can take minutes
+                            indexer.export_index(compute_hub_stats=False)
+                            index_lock.release()
                             _search_engine.reload_if_needed()
+                            with _refresh_cond:
+                                _refresh_completed_gen = max(_refresh_completed_gen, target_gen)
+                                _refresh_cond.notify_all()
+                            if statistics:
+                                indexer.export_index(stop_event=_YieldToNewerWork(target_gen, cfg_snapshot.index_dir))
+                                _search_engine.reload_if_needed()
+                        else:
+                            setup_is_indexing = True
                     except _ExportCancelled:
-                        pass
+                        with _refresh_cond:
+                            _refresh_statistics = True  # with the next refresh
                     except Exception as exc:
                         print(
                             f"[server] Warning: failed to refresh index after library change: {exc}",
                             file=sys.stderr,
                         )
+                    finally:
+                        index_lock.release()
+
+            if setup_is_indexing:
+                # Its indexer owns the index files and follows config.json; export once it is done
+                with _refresh_cond:
+                    _refresh_statistics = _refresh_statistics or statistics
+                _time.sleep(_REFRESH_RETRY_SEC)
+                continue
 
             with _refresh_cond:
                 if target_gen > _refresh_completed_gen:
