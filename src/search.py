@@ -8,14 +8,15 @@ import os
 import re
 import threading
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 import librosa
 import numpy as np
 
 from config import AppConfig, load_config, norm_path_key
+from src.drum_names import names_drum
 from src.embedder import AudioTooLongError, ClapEmbedder, InvalidAudioError, get_audio_duration
 from src import features as F
 from src.timbre import TimbreEmbedder, extract_onset_gated_windows
@@ -91,6 +92,14 @@ def is_arp_preset(item: dict[str, Any], library_roots: Sequence[Path] | None = N
         if _ARP_PATTERN.search(part):
             return True
     return False
+
+
+def is_drum_preset(item: dict[str, Any], library_roots: Sequence[Path] | None = None) -> bool:
+    """Return True if a preset is a drum sound by its name and folders (src/drum_names.py)."""
+    parts = _relative_preset_parts(
+        str(item.get("preset_path", "")), rel_path=str(item.get("rel_path", "")), library_roots=library_roots
+    )
+    return names_drum(str(item.get("preset_name", "")), parts[:-1])
 
 
 @dataclass(frozen=True)
@@ -172,6 +181,18 @@ class _IndexSnapshot:
     hub_mean: np.ndarray | None = None
     hub_mean_avg: float = 0.0
     between: _NotesBetween | None = None
+    # "Hide arps" / "Hide drums" per preset, worked out by the first search that needs them: reading
+    # every name takes too long for each search
+    name_flags: dict[tuple[str, ...], np.ndarray] = field(default_factory=dict)
+
+    def flags(self, kind: str, check: Callable[..., bool], library_roots: Sequence[Path]) -> np.ndarray:
+        key = (kind, *map(str, library_roots))
+        found = self.name_flags.get(key)
+        if found is None:
+            hits = (check(p, library_roots=library_roots) for p in self.presets)
+            found = np.fromiter(hits, dtype=bool, count=len(self.presets))
+            self.name_flags[key] = found
+        return found
 
 
 def _snapshot_consistent(snap: _IndexSnapshot) -> bool:
@@ -768,6 +789,7 @@ class PresetSearchEngine:
         end_sec: float | None = None,
         deep_match: bool = False,
         deep_match_k: int = 20,
+        exclude_drums: bool = False,
     ) -> list[dict[str, Any]]:
         """Find Top-K Serum presets that best match a reference audio file."""
         k_req = int(top_k if top_k is not None else self.config.default_top_k)
@@ -786,15 +808,14 @@ class PresetSearchEngine:
             return []
 
         library_roots = [lib.path for lib in self.config.preset_libraries]
-        valid = np.asarray(
-            [
-                i
-                for i, item in enumerate(snap.presets)
-                if not (norm_filter in ("serum1", "serum2") and item.get("synth") != norm_filter)
-                and not (exclude_arps and is_arp_preset(item, library_roots=library_roots))
-            ],
-            dtype=np.int64,
-        )
+        shown = np.ones(len(snap.presets), dtype=bool)
+        if norm_filter != "all":
+            shown &= np.fromiter((p.get("synth") == norm_filter for p in snap.presets), dtype=bool, count=shown.size)
+        if exclude_arps:
+            shown &= ~snap.flags("arp", is_arp_preset, library_roots)
+        if exclude_drums:
+            shown &= ~snap.flags("drum", is_drum_preset, library_roots)
+        valid = np.flatnonzero(shown).astype(np.int64)
         if valid.size == 0:
             return []
 

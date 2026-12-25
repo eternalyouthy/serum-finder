@@ -84,6 +84,7 @@ public:
                          int topK,
                          const juce::String& synthFilter,
                          bool excludeArps,
+                         bool excludeDrums,
                          double startSec,
                          double endSec,
                          juce::Array<SearchMatch>& outMatches,

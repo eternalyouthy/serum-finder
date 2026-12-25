@@ -7,6 +7,7 @@
 
 #include <JuceHeader.h>
 #include <cmath>
+#include <optional>
 
 namespace sf
 {
@@ -104,6 +105,28 @@ inline void saveDarkPreference(bool dark)
     if (obj == nullptr)
         v = juce::var(obj = new juce::DynamicObject());
     obj->setProperty("plugin_theme", dark ? "dark" : "light");
+    f.replaceWithText(juce::JSON::toString(v, false));
+}
+
+// The results filter "Hide Drums": the last click counts in every project and window. Empty until then
+// (it is on, or what the project saved).
+inline std::optional<bool> loadHideDrumsPreference()
+{
+    auto v = juce::JSON::parse(uiSettingsFile());
+    if (auto* obj = v.getDynamicObject(); obj != nullptr && obj->hasProperty("hide_drums"))
+        return static_cast<bool>(obj->getProperty("hide_drums"));
+    return {};
+}
+
+inline void saveHideDrumsPreference(bool hide)
+{
+    auto f = uiSettingsFile();
+    f.getParentDirectory().createDirectory();
+    auto v = juce::JSON::parse(f);
+    auto* obj = v.getDynamicObject();
+    if (obj == nullptr)
+        v = juce::var(obj = new juce::DynamicObject());
+    obj->setProperty("hide_drums", hide);
     f.replaceWithText(juce::JSON::toString(v, false));
 }
 

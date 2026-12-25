@@ -117,7 +117,8 @@ Load **Serum Finder** as a VST3 instrument in your DAW (for example, in the FL S
 on an Instrument track) alongside Serum or Serum 2.
 
 - **Search:** drop a sample (up to 20 s) or browse for one, then get the top matches (Top-K 1–20,
-  7 by default). Filter by synth (Serum 1 / Serum 2) and hide arp presets. Audition previews through
+  7 by default). Filter by synth (Serum 1 / Serum 2) and hide drums and arp presets (**Hide Drums** is on by
+  default: turn it off to look for a kick or a hat). Audition previews through
   the channel, or drag a match (`:: Drag`) straight into Serum.
 - **Record from your mix (Serum Finder Capture):** a second plugin, an audio effect installed
   together with the instrument (VST3 on Windows and macOS, plus AU on macOS). Put it on the master

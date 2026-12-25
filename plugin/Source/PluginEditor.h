@@ -507,6 +507,7 @@ private:
     juce::Label volumeLabel { {}, "Vol:" };
     juce::Slider volumeSlider;
     juce::ComboBox synthFilterBox;
+    juce::ToggleButton excludeDrumsToggle { "Hide Drums" };
     juce::ToggleButton excludeArpsToggle { "Hide Arps" };
     juce::Label topKLabel { {}, "Top-K:" };
     juce::Slider topKSlider;

@@ -22,6 +22,7 @@ public:
         int activeTab { 0 };
         int synthFilterId { 1 };
         bool excludeArps { true };
+        bool excludeDrums { true };
         int topK { 7 };
         int editorWidth { 860 };  // room for the header status next to the About (i) button
         int editorHeight { 580 };

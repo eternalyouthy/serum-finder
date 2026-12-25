@@ -1684,6 +1684,21 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     synthFilterBox.onChange = [this] { uiState->synthFilterId = synthFilterBox.getSelectedId(); };
     addAndMakeVisible(synthFilterBox);
 
+    excludeDrumsToggle.setTooltip("Leave kicks, snares, hats and other percussion out of the results. "
+                                  "Turn it off to look for a drum sound.");
+    excludeDrumsToggle.setToggleState(uiState->excludeDrums, juce::dontSendNotification);
+    excludeDrumsToggle.onClick = [this] {
+        uiState->excludeDrums = excludeDrumsToggle.getToggleState();
+        sf::saveHideDrumsPreference(uiState->excludeDrums);
+        if (!uiState->loadedSampleFile.existsAsFile() || !uiState->loadedSampleValid)
+            return;
+        if (uiState->isSearching)
+            scheduleSelectionSearch();  // runs after the current one, which still has the old choice
+        else
+            runSearchForFile(uiState->loadedSampleFile);
+    };
+    addAndMakeVisible(excludeDrumsToggle);
+
     excludeArpsToggle.setToggleState(uiState->excludeArps, juce::dontSendNotification);
     excludeArpsToggle.onClick = [this] {
         uiState->excludeArps = excludeArpsToggle.getToggleState();
@@ -2233,17 +2248,31 @@ void SerumFinderAudioProcessorEditor::resized()
 
         content.removeFromTop(8);
         auto filterRow = content.removeFromTop(28);
+        // The status text gets its own line unless about 260 px are left for it (the default window is
+        // narrower); near the 680 px minimum the Top-K slider is shorter too
+        const bool statusBelow = filterRow.getWidth() < 940;
+        const bool narrow = filterRow.getWidth() < 680;
         synthFilterBox.setBounds(filterRow.removeFromLeft(108));
         filterRow.removeFromLeft(8);
+        excludeDrumsToggle.setBounds(filterRow.removeFromLeft(102));
+        filterRow.removeFromLeft(6);
         excludeArpsToggle.setBounds(filterRow.removeFromLeft(90));
         filterRow.removeFromLeft(6);
         topKLabel.setBounds(filterRow.removeFromLeft(44));
-        topKSlider.setBounds(filterRow.removeFromLeft(112));
+        topKSlider.setBounds(filterRow.removeFromLeft(narrow ? 90 : 112));
         filterRow.removeFromLeft(8);
         searchNowBtn.setBounds(filterRow.removeFromLeft(84));
         // Pinned to the right edge like All Synths on the left; the status text takes what is between
         historyBtn.setBounds(filterRow.removeFromRight(96));
-        queryInfoLabel.setBounds(filterRow.reduced(8, 0));
+        if (statusBelow)
+        {
+            content.removeFromTop(4);
+            queryInfoLabel.setBounds(content.removeFromTop(20));
+        }
+        else
+        {
+            queryInfoLabel.setBounds(filterRow.reduced(8, 0));
+        }
 
         content.removeFromTop(8);
         resultsListBox.setBounds(content);
@@ -2325,7 +2354,7 @@ void SerumFinderAudioProcessorEditor::switchTab(ActiveTab tab)
 
     juce::Component* searchComps[] = {
         &browseAudioBtn, &clearInputBtn, &volumeLabel, &volumeSlider,
-        &synthFilterBox, &excludeArpsToggle, &topKLabel, &topKSlider, &searchNowBtn, &historyBtn, &queryInfoLabel,
+        &synthFilterBox, &excludeDrumsToggle, &excludeArpsToggle, &topKLabel, &topKSlider, &searchNowBtn, &historyBtn, &queryInfoLabel,
         &resultsListBox
     };
     for (auto* c : searchComps)
@@ -2795,6 +2824,8 @@ void SerumFinderAudioProcessorEditor::syncSearchControlsFromState()
     searchNowBtn.setEnabled(hasFile && uiState->loadedSampleValid && !uiState->isSearching);
     queryInfoLabel.setColour(juce::Label::textColourId, colourForTone(uiState->queryInfoTone));
     queryInfoLabel.setText(uiState->queryInfoText, juce::dontSendNotification);
+    excludeDrumsToggle.setToggleState(uiState->excludeDrums, juce::dontSendNotification);
+    excludeArpsToggle.setToggleState(uiState->excludeArps, juce::dontSendNotification);
     resultsListBox.updateContent();
     resultsListBox.repaint();
     if (hintVisibilityChanged)
@@ -2983,6 +3014,7 @@ void SerumFinderAudioProcessorEditor::runSearchForFile(const juce::File& file)
     const int filterId = synthFilterBox.getSelectedId();
     const juce::String synthFilter = (filterId == 2) ? "serum1" : (filterId == 3 ? "serum2" : "all");
     const bool excludeArps = excludeArpsToggle.getToggleState();
+    const bool excludeDrums = excludeDrumsToggle.getToggleState();
 
     const double sampleDur = uiState->loadedSampleDurationSec;
     const double startSec = (sampleDur > 0.0 && uiState->selectionEndSec > uiState->selectionStartSec)
@@ -2997,6 +3029,7 @@ void SerumFinderAudioProcessorEditor::runSearchForFile(const juce::File& file)
 
     uiState->synthFilterId = filterId;
     uiState->excludeArps = excludeArps;
+    uiState->excludeDrums = excludeDrums;
     uiState->topK = topK;
     uiState->isSearching = true;
     const juce::uint64 gen = ++uiState->searchGeneration;
@@ -3017,13 +3050,13 @@ void SerumFinderAudioProcessorEditor::runSearchForFile(const juce::File& file)
     hq.entryId = uiState->historyEntryId;
 
     juce::Component::SafePointer<SerumFinderAudioProcessorEditor> safeThis(this);
-    juce::Thread::launch([safeThis, state = uiState, client = backend, file, topK, synthFilter, excludeArps, startSec, endSec, rangeLabel, gen, shownName, hq]() mutable {
+    juce::Thread::launch([safeThis, state = uiState, client = backend, file, topK, synthFilter, excludeArps, excludeDrums, startSec, endSec, rangeLabel, gen, shownName, hq]() mutable {
         // Keep running even if the DAW closes/hides the editor while the user opens Serum.
         client->ensureBackendStarted();
         juce::Array<SearchMatch> results;
         int indexedTotal = 0;
         juce::String err;
-        bool ok = client->searchAudioFile(file, topK, synthFilter, excludeArps, startSec, endSec, results, indexedTotal, err);
+        bool ok = client->searchAudioFile(file, topK, synthFilter, excludeArps, excludeDrums, startSec, endSec, results, indexedTotal, err);
         if (ok && !results.isEmpty())
         {
             hq.topName = results.getReference(0).presetName;
@@ -3048,7 +3081,9 @@ void SerumFinderAudioProcessorEditor::runSearchForFile(const juce::File& file)
                 state->queryInfoTone = Tone::Muted;
                 if (!results.isEmpty())
                     sf::FullVersionSchedule::shared().searchSucceeded();
-                if (results.isEmpty())
+                if (results.isEmpty() && indexedTotal > 0)
+                    state->queryInfoText = "No matches: the filters hide all " + juce::String(indexedTotal) + " indexed presets.";
+                else if (results.isEmpty())
                     state->queryInfoText = "No matches (indexed presets: " + juce::String(indexedTotal)
                                            + "). Index libraries in the second tab first.";
                 else

@@ -940,6 +940,7 @@ bool BackendClient::searchAudioFile(const juce::File& audioFile,
                                     int topK,
                                     const juce::String& synthFilter,
                                     bool excludeArps,
+                                    bool excludeDrums,
                                     double startSec,
                                     double endSec,
                                     juce::Array<SearchMatch>& outMatches,
@@ -960,6 +961,7 @@ bool BackendClient::searchAudioFile(const juce::File& audioFile,
     reqObj->setProperty("top_k", topK);
     reqObj->setProperty("synth", synthFilter);
     reqObj->setProperty("exclude_arps", excludeArps);
+    reqObj->setProperty("exclude_drums", excludeDrums);
     if (endSec > startSec && startSec >= 0.0)
     {
         reqObj->setProperty("start_sec", startSec);

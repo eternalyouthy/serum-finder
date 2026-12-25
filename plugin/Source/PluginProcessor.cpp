@@ -424,6 +424,8 @@ float SerumFinderAudioProcessor::getPreviewGain() const
 
 juce::AudioProcessorEditor* SerumFinderAudioProcessor::createEditor()
 {
+    // The user's last "Hide Drums" wins over what a project saved
+    uiState->excludeDrums = sf::loadHideDrumsPreference().value_or(uiState->excludeDrums);
     return new SerumFinderAudioProcessorEditor(*this);
 }
 
@@ -437,6 +439,7 @@ void SerumFinderAudioProcessor::getStateInformation(juce::MemoryBlock& destData)
     {
         root->setProperty("synthFilterId", uiState->synthFilterId);
         root->setProperty("excludeArps", uiState->excludeArps);
+        root->setProperty("excludeDrums", uiState->excludeDrums);
         root->setProperty("topK", uiState->topK);
         root->setProperty("loadedSamplePath", uiState->loadedSampleFile.getFullPathName());
         root->setProperty("queryKind", uiState->queryKind);
@@ -510,6 +513,9 @@ void SerumFinderAudioProcessor::setStateInformation(const void* data, int sizeIn
         uiState->synthFilterId = juce::jlimit(1, 3, static_cast<int>(root->getProperty("synthFilterId")));
     if (root->hasProperty("excludeArps"))
         uiState->excludeArps = static_cast<bool>(root->getProperty("excludeArps"));
+    if (root->hasProperty("excludeDrums"))
+        uiState->excludeDrums = static_cast<bool>(root->getProperty("excludeDrums"));
+    uiState->excludeDrums = sf::loadHideDrumsPreference().value_or(uiState->excludeDrums);
     if (root->hasProperty("topK"))
         uiState->topK = juce::jlimit(1, 20, static_cast<int>(root->getProperty("topK")));
 

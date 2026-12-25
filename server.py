@@ -371,6 +371,7 @@ class SearchPathRequest(BaseModel):
     top_k: int = 7
     synth: str = "all"
     exclude_arps: bool = True
+    exclude_drums: bool = False  # a plugin without the switch must not hide them
     start_sec: float | None = None
     end_sec: float | None = None
     deep_match: bool = False
@@ -648,6 +649,7 @@ def search_presets_by_path(req: SearchPathRequest) -> dict[str, Any]:
             top_k=top_k,
             synth_filter=norm_synth,
             exclude_arps=req.exclude_arps,
+            exclude_drums=req.exclude_drums,
             start_sec=req.start_sec,
             end_sec=req.end_sec,
             deep_match=req.deep_match,
@@ -790,6 +792,7 @@ async def search_presets(
     top_k: int = Form(7),
     synth: str = Form("all"),
     exclude_arps: bool = Form(True),
+    exclude_drums: bool = Form(False),
     start_sec: float | None = Form(None),
     end_sec: float | None = Form(None),
     deep_match: bool = Form(False),
@@ -824,6 +827,7 @@ async def search_presets(
             top_k=top_k_val,
             synth_filter=norm_synth,
             exclude_arps=exclude_arps,
+            exclude_drums=exclude_drums,
             start_sec=start_sec,
             end_sec=end_sec,
             deep_match=deep_match,
