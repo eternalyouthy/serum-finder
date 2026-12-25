@@ -292,8 +292,6 @@ private:
               text(": наиграй найденный звук с ПК или по MIDI", ": play the sound you found from your PC keyboard or MIDI") },
             { text("Избранное", "Favorites"),
               text(": отмечай лучшие пресеты звёздочкой", ": star the best presets") },
-            { text("Чище результаты", "Cleaner results"),
-              text(": ударные скрываются одним кликом", ": hide drums in one click") },
         };
         for (const auto& item : items)
         {
