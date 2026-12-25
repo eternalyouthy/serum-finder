@@ -148,8 +148,8 @@ public:
         enBtn.setBounds(top.removeFromLeft(84));
         auto row = area.removeFromBottom(kButtonH);
         const int w = (row.getWidth() - 10) / 2;
-        moreBtn.setBounds(row.removeFromLeft(w));
-        closeBtn.setBounds(row.removeFromRight(w));
+        closeBtn.setBounds(row.removeFromLeft(w));
+        moreBtn.setBounds(row.removeFromRight(w));
     }
 
     void paint(juce::Graphics& g) override
@@ -232,30 +232,46 @@ private:
                                                  body, p.muted)));
         area.removeFromTop(9);
 
-        // Synth names as small pills
-        const juce::Font pillFont(juce::FontOptions(12.0f));
-        int x = area.getX(), y = area.getY();
-        for (const char* name : { "Serum 1", "Serum 2", "Omnisphere", "Nexus", "Analog Lab", "Pigments", "Vital",
-                                  "Phase Plant", "Sylenth1", "Spire", "Diva", "ANA 2", "Hive", "Bazille", "ACE",
-                                  "Surge XT", "ElectraX" })
+        // Synth names as small pills, always in two rows: smaller ones where the font is wider
+        const juce::StringArray synths { "Serum 1-2", "Omnisphere", "Nexus", "Analog Lab", "Pigments", "Vital",
+                                         "Phase Plant", "Sylenth1", "Spire", "Diva", "ANA 2", "Hive", "Bazille",
+                                         "ACE", "Surge XT", "ElectraX" };
+        int y = area.getY();
+        auto layoutPills = [&](float fontSize, int padding, juce::Graphics* target) {
+            const juce::Font font(juce::FontOptions { fontSize });
+            int x = area.getX(), rows = 1;
+            y = area.getY();
+            for (const auto& name : synths)
+            {
+                const int w = (int) std::ceil(juce::GlyphArrangement::getStringWidth(font, name)) + padding;
+                if (x + w > area.getRight())
+                {
+                    x = area.getX();
+                    y += 26;
+                    ++rows;
+                }
+                if (target != nullptr)
+                {
+                    const juce::Rectangle<int> pill(x, y, w, 21);
+                    target->setColour(p.surfaceAlt);
+                    target->fillRoundedRectangle(pill.toFloat(), 6.0f);
+                    target->setColour(p.text);
+                    target->setFont(font);
+                    target->drawText(name, pill, juce::Justification::centred, false);
+                }
+                x += w + 5;
+            }
+            return rows;
+        };
+        float pillFontSize = 12.0f;
+        int pillPadding = 16;
+        while (layoutPills(pillFontSize, pillPadding, nullptr) > 2 && pillFontSize > 9.0f)
         {
-            const int w = (int) std::ceil(juce::GlyphArrangement::getStringWidth(pillFont, name)) + 16;
-            if (x + w > area.getRight())
-            {
-                x = area.getX();
-                y += 26;
-            }
-            if (g != nullptr)
-            {
-                const juce::Rectangle<int> pill(x, y, w, 21);
-                g->setColour(p.surfaceAlt);
-                g->fillRoundedRectangle(pill.toFloat(), 6.0f);
-                g->setColour(p.text);
-                g->setFont(pillFont);
-                g->drawText(name, pill, juce::Justification::centred, false);
-            }
-            x += w + 5;
+            pillFontSize -= 0.5f;
+            pillPadding = juce::jmax(8, pillPadding - 2);
         }
+        if (g != nullptr)
+            layoutPills(pillFontSize, pillPadding, g);
         area.setTop(y + 21 + 12);
 
         struct Item { juce::String head, rest; };
