@@ -1,6 +1,7 @@
 #include "PluginEditor.h"
 #include "SFLogo.h"
 #include "SFAbout.h"
+#include "SFFullVersion.h"
 #include "SFIndexSpeed.h"
 #include <cmath>
 
@@ -1865,6 +1866,58 @@ void SerumFinderAudioProcessorEditor::showAbout(bool shouldShow)
     aboutOverlay->grabKeyboardFocus();
 }
 
+void SerumFinderAudioProcessorEditor::updateFullVersionNotice()
+{
+    if (!isShowing())
+    {
+        quietSeconds = 0;
+        return;
+    }
+    auto& schedule = sf::FullVersionSchedule::shared();
+    schedule.windowOpenTick(juce::Time::getMillisecondCounter());
+
+    const bool busy = fullVersionOverlay != nullptr || aboutOverlay != nullptr || speedInfoOverlay != nullptr
+                      || historyPanel != nullptr || uiState->activeTab != 0 || isIndexing || uiState->isSearching
+                      || uiState->isRenderingPreset || selectionSearchDueMs != 0 || liveRecording || isDragOver
+                      || isDraggingOut || audioProcessor.isPreviewPlaying()
+                      || juce::ModifierKeys::currentModifiers.isAnyMouseButtonDown()
+                      || juce::Component::getNumCurrentlyModalComponents() > 0;
+    quietSeconds = busy ? 0 : quietSeconds + 1;
+    if (quietSeconds < 5)
+        return;
+    const auto now = juce::Time::currentTimeMillis();
+    if (schedule.isDue(now) && schedule.markShown(now))
+        showFullVersionNotice(true);
+}
+
+void SerumFinderAudioProcessorEditor::showFullVersionNotice(bool shouldShow)
+{
+    juce::Component::SafePointer<SerumFinderAudioProcessorEditor> safeThis(this);
+    if (!shouldShow)
+    {
+        // Deferred: called from inside the overlay's own click handler.
+        juce::MessageManager::callAsync([safeThis] {
+            if (safeThis != nullptr)
+                safeThis->fullVersionOverlay.reset();
+        });
+        return;
+    }
+    fullVersionOverlay = std::make_unique<sf::FullVersionOverlay>(
+        [] { return gPal; }, sf::FullVersionSchedule::shared().useRussian(),
+        [](bool russian) { sf::FullVersionSchedule::shared().saveLanguage(russian); },
+        [safeThis] {
+            if (safeThis != nullptr)
+                safeThis->showFullVersionNotice(false);
+        });
+    addAndMakeVisible(*fullVersionOverlay);
+    fullVersionOverlay->setBounds(getLocalBounds());
+    fullVersionOverlay->toFront(false);
+    // It opens by itself, so in a DAW it must not take the keyboard (space = play) from the host.
+    if (audioProcessor.wrapperType == juce::AudioProcessor::wrapperType_Standalone
+        && juce::Process::isForegroundProcess())
+        fullVersionOverlay->grabKeyboardFocus();
+}
+
 void SerumFinderAudioProcessorEditor::setDarkTheme(bool dark)
 {
     const sf::Palette oldPal = gPal;
@@ -2129,6 +2182,8 @@ void SerumFinderAudioProcessorEditor::resized()
     layoutHeader();
     if (aboutOverlay != nullptr)
         aboutOverlay->setBounds(getLocalBounds());
+    if (fullVersionOverlay != nullptr)
+        fullVersionOverlay->setBounds(getLocalBounds());
     if (speedInfoOverlay != nullptr)
         speedInfoOverlay->setBounds(getLocalBounds());
 
@@ -2520,6 +2575,8 @@ void SerumFinderAudioProcessorEditor::dragMatchAtRow(int row)
 void SerumFinderAudioProcessorEditor::timerCallback()
 {
     tickCounter++;
+    if (tickCounter % 30 == 0)
+        updateFullVersionNotice();
 
     if (selectionSearchDueMs != 0 && !uiState->isSearching
         && juce::Time::getMillisecondCounter() >= selectionSearchDueMs)
@@ -2989,6 +3046,8 @@ void SerumFinderAudioProcessorEditor::runSearchForFile(const juce::File& file)
             {
                 state->matches = results;
                 state->queryInfoTone = Tone::Muted;
+                if (!results.isEmpty())
+                    sf::FullVersionSchedule::shared().searchSucceeded();
                 if (results.isEmpty())
                     state->queryInfoText = "No matches (indexed presets: " + juce::String(indexedTotal)
                                            + "). Index libraries in the second tab first.";

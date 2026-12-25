@@ -33,6 +33,7 @@ class IndexEta:
     # workers would otherwise look like a slow PC
     PRIOR_SEC = 60.0  # costs measured on this PC
     PRIOR_DEFAULT_SEC = 20.0  # built-in costs
+    CHUNK = 10  # presets one worker gets at a time (config.batch_size_per_worker)
     SMOOTH_SEC = 45.0  # less early in the run, when the estimate is still settling
 
     def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
@@ -67,7 +68,8 @@ class IndexEta:
                 self._last[synth] = (left, done)
                 left_presets += left
                 workers = max(1.0, float(workers))
-                left_work += left * float(seconds) / workers
+                # The last chunks cannot be shared out: ten presets left keep one worker busy, not all
+                left_work += left * float(seconds) / min(workers, max(1.0, math.ceil(left / self.CHUNK)))
                 self._seconds[synth] = float(seconds)
                 if prev is None:
                     continue

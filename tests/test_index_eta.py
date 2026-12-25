@@ -98,6 +98,9 @@ class TestIndexEta(unittest.TestCase):
                 self.assertLess(abs(got - last), 40)
             last = got
 
+    def test_the_last_chunk_has_one_worker(self) -> None:
+        self.assertEqual(self.feed(0, ("serum2", 10, 0, 6.0, 4), measured=True), 60)
+
     def test_zero_when_only_saving_is_left(self) -> None:
         self.feed(0, ("serum1", 0, 50, 1.0))
         self.assertIsNone(self.eta.eta_seconds())  # nothing was indexed in this run

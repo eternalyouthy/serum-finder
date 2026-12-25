@@ -3256,7 +3256,7 @@ private:
     {
         showCounts();
         const int seq = ++recountSeq;
-        const auto folders = env.folders;
+        auto folders = env.folders;
         const auto root = env.projectRoot;
         const bool readIndex = ! indexCounted;
         juce::Component::SafePointer<SetupPage> safe(this);

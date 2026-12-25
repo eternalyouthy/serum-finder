@@ -13,6 +13,7 @@
 namespace sf
 {
 class AboutOverlay;  // SFAbout.h, shared with the setup
+class FullVersionOverlay;  // SFFullVersion.h
 }
 
 class PlayPauseButton : public juce::Button
@@ -347,6 +348,8 @@ private:
     void onSelectionChanged(bool isFinal);
     void switchTab(ActiveTab tab);
     void showAbout(bool shouldShow);
+    void updateFullVersionNotice();  // once a second: shows the notice when it is due and nothing is going on
+    void showFullVersionNotice(bool shouldShow);
     void updateBackendHealthAsync();
     void applyBackendStatus(const BackendStatus& st);
     void restartBackendAsync();
@@ -447,6 +450,8 @@ private:
     // Header (logo + title is a button that opens the About panel)
     std::unique_ptr<BrandButton> brandButton;
     std::unique_ptr<sf::AboutOverlay> aboutOverlay;  // SFAbout.h
+    std::unique_ptr<sf::FullVersionOverlay> fullVersionOverlay;  // SFFullVersion.h
+    int quietSeconds { 0 };  // how long nothing has been going on (updateFullVersionNotice)
     class SpeedInfoButton;
     class SpeedInfoOverlay;
     class SpeedSelector;

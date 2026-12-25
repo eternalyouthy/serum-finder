@@ -26,6 +26,7 @@ set(SERUM_FINDER_SOURCES
     Source/SFTheme.h
     Source/SFLogo.h
     Source/SFAbout.h
+    Source/SFFullVersion.h
     Source/SearchHistory.h
     Source/PlaybackDevice.h
     Source/SystemAudioRecorder.cpp
