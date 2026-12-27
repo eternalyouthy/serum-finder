@@ -9,6 +9,8 @@
 #include <functional>
 #include <vector>
 #include "SFTheme.h"
+#include "A11y/AccessibleToggleButton.h"
+#include "A11y/ModalOverlay.h"
 
 namespace sf
 {
@@ -122,17 +124,18 @@ private:
     bool ticking { false };
 };
 
-class FullVersionOverlay : public juce::Component
+class FullVersionOverlay : public a11y::ModalOverlay
 {
 public:
     // onLanguage(russian) stores the choice; onClose must remove the overlay asynchronously
     // (it is called from inside the overlay's own handlers).
     FullVersionOverlay(std::function<Palette()> paletteFn, bool startInRussian,
                        std::function<void(bool)> onLanguageFn, std::function<void()> onCloseFn)
-        : paletteOf(std::move(paletteFn)), onLanguage(std::move(onLanguageFn)), onClose(std::move(onCloseFn)),
-          russian(startInRussian)
+        : ModalOverlay("Synth Finder full version"), paletteOf(std::move(paletteFn)),
+          onLanguage(std::move(onLanguageFn)), onClose(std::move(onCloseFn)), russian(startInRussian)
     {
-        setWantsKeyboardFocus(true);
+        ruBtn.setRadioGroupId(1, juce::dontSendNotification);
+        enBtn.setRadioGroupId(1, juce::dontSendNotification);
         ruBtn.setButtonText(juce::String::fromUTF8("Русский"));
         ruBtn.onClick = [this] { pickLanguage(true); };
         enBtn.onClick = [this] { pickLanguage(false); };
@@ -143,10 +146,17 @@ public:
         };
         closeBtn.getProperties().set(kRole, kGhost);
         closeBtn.onClick = [this] { close(); };
-        for (auto* b : { &ruBtn, &enBtn, &moreBtn, &closeBtn })
+        int order = 0;
+        for (auto* b : std::initializer_list<juce::TextButton*> { &ruBtn, &enBtn, &closeBtn, &moreBtn })
+        {
             addAndMakeVisible(b);
+            b->setWantsKeyboardFocus(true);
+            b->setExplicitFocusOrder(++order);
+        }
         updateTexts();
     }
+
+    void open() { ModalOverlay::open(closeBtn); }
 
     void resized() override
     {
@@ -179,15 +189,8 @@ public:
             close();
     }
 
-    bool keyPressed(const juce::KeyPress& key) override
-    {
-        if (key != juce::KeyPress::escapeKey)
-            return false;
-        close();
-        return true;
-    }
-
 private:
+    void requestClose() override { close(); }
     static constexpr int kPad = 22, kLangH = 26, kButtonH = 34;
 
     juce::String text(const char* ru, const char* en) const { return juce::String::fromUTF8(russian ? ru : en); }
@@ -208,10 +211,14 @@ private:
         enBtn.setToggleState(!russian, juce::dontSendNotification);
         moreBtn.setButtonText(text("Подробнее об этом", "Learn more"));
         closeBtn.setButtonText(text("Продолжить работу", "Keep working"));
+        setTitle(russian ? juce::String::fromUTF8(u8"Полная версия Synth Finder") : juce::String("Synth Finder full version"));
+        juce::StringArray paragraphs;
+        layoutContent({ 0, 0, 500, 10000 }, nullptr, &paragraphs);
+        setDescription(paragraphs.joinIntoString("\n"));
     }
 
     // Draws the content, or only measures it (g == nullptr). Returns its height.
-    int layoutContent(juce::Rectangle<int> area, juce::Graphics* g) const
+    int layoutContent(juce::Rectangle<int> area, juce::Graphics* g, juce::StringArray* paragraphs = nullptr) const
     {
         const auto p = paletteOf();
         const int startY = area.getY();
@@ -219,6 +226,8 @@ private:
         const juce::Font bold(juce::FontOptions(13.5f, juce::Font::bold));
 
         auto paragraph = [&](juce::Rectangle<int> r, const juce::AttributedString& s) {
+            if (paragraphs != nullptr)
+                paragraphs->add(s.getText());
             juce::TextLayout layout;
             layout.createLayout(s, (float) r.getWidth());
             const int h = (int) std::ceil(layout.getHeight());
@@ -332,7 +341,8 @@ private:
     std::function<void(bool)> onLanguage;
     std::function<void()> onClose;
     bool russian;
-    juce::TextButton ruBtn, enBtn { "English" }, moreBtn, closeBtn;
+    a11y::AccessibleTextToggle ruBtn, enBtn { "English" };
+    juce::TextButton moreBtn, closeBtn;
 
     JUCE_DECLARE_NON_COPYABLE(FullVersionOverlay)
 };

@@ -16,7 +16,15 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(JUCE)
 
+set(SERUM_FINDER_A11Y_SOURCES
+    Source/A11y/ScreenReaderAnnouncer.cpp
+    Source/A11y/ScreenReaderAnnouncer.h
+    Source/A11y/AccessibleToggleButton.h
+    Source/A11y/A11yKeys.h
+)
+
 set(SERUM_FINDER_SOURCES
+    ${SERUM_FINDER_A11Y_SOURCES}
     Source/BackendClient.cpp
     Source/BackendClient.h
     Source/PluginProcessor.cpp
@@ -142,7 +150,15 @@ juce_add_gui_app(SerumFinderSetup
 )
 
 juce_generate_juce_header(SerumFinderSetup)
-target_sources(SerumFinderSetup PRIVATE Installer/Main.cpp)
+target_sources(SerumFinderSetup PRIVATE Installer/Main.cpp ${SERUM_FINDER_A11Y_SOURCES})
+
+foreach(sf_target SerumFinder SerumFinderCapture SerumFinderSetup)
+    target_include_directories(${sf_target} PRIVATE Source)
+    if(WIN32)
+        # UIAutomationCore is loaded dynamically; these are the COM and window APIs it uses.
+        target_link_libraries(${sf_target} PRIVATE ole32 oleaut32 user32)
+    endif()
+endforeach()
 target_compile_options(SerumFinderSetup PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
 # FEATURE_VERSION of the backend this setup ships: the installed copy of src/features.py is the
 # OLD one until the install runs, so the setup page cannot read it from there.

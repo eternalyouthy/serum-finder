@@ -8,6 +8,7 @@
 #include <functional>
 #include "SFTheme.h"
 #include "SFLogo.h"
+#include "A11y/ModalOverlay.h"
 
 namespace sf
 {
@@ -17,16 +18,20 @@ inline const char* const kCoffeeUrl = "https://buymeacoffee.com/serumfinder";
 inline const char* const kDonateRubUrl = "https://t.me/tribute/app?startapp=dVQJ";
 inline const char* const kFullVersionUrl = "https://t.me/synthfinderlicense_bot";
 
-class AboutOverlay : public juce::Component
+class AboutOverlay : public a11y::ModalOverlay
 {
 public:
     // paletteFn returns the window's current palette (it changes with the theme toggle);
     // onClose is called from Close, Esc or a click on the backdrop (remove the overlay
     // asynchronously: it is called from inside the overlay's own handlers).
     AboutOverlay(std::function<Palette()> paletteFn, std::function<void()> onCloseFn)
-        : paletteOf(std::move(paletteFn)), onClose(std::move(onCloseFn))
+        : ModalOverlay("About Serum Finder"), paletteOf(std::move(paletteFn)), onClose(std::move(onCloseFn))
     {
-        setWantsKeyboardFocus(true);
+        setDescription("Version " + juce::String(ProjectInfo::versionString)
+                       + ". Idea: iBenji. Built by Claude and Gemini. ML and upkeep: eternalyouthy. " + bodyText());
+        maintainerBtn.setInterceptsMouseClicks(false, false);
+        maintainerBtn.onClick = [] { juce::URL(kMaintainerUrl).launchInDefaultBrowser(); };
+        addAndMakeVisible(maintainerBtn);
         githubBtn.getProperties().set(kRole, kPrimary);
         githubBtn.onClick = [] { juce::URL(kRepoUrl).launchInDefaultBrowser(); };
         telegramBtn.getProperties().set(kRole, kPrimary);
@@ -46,7 +51,16 @@ public:
         addAndMakeVisible(githubBtn);
         addAndMakeVisible(telegramBtn);
         addAndMakeVisible(closeBtn);
+        int order = 0;
+        for (auto* button : std::initializer_list<juce::TextButton*> {
+                 &maintainerBtn, &fullVersionBtn, &coffeeBtn, &donateRubBtn, &githubBtn, &telegramBtn, &closeBtn })
+        {
+            button->setWantsKeyboardFocus(true);
+            button->setExplicitFocusOrder(++order);
+        }
     }
+
+    void open() { ModalOverlay::open(closeBtn); }
 
     void resized() override
     {
@@ -54,6 +68,8 @@ public:
         // Row above it: the two donate buttons, centred, same height as the bottom row.
         // Above them, over the full width: the full version.
         auto area = cardBounds().reduced((int) kPad);
+        maintainerBtn.setBounds(area.withTrimmedTop((int) (kHeaderH + 18.0f + 2.0f * kRowH))
+                                   .removeFromTop((int) kRowH));
         auto buttons = area.removeFromBottom((int) kButtonsH);
         area.removeFromBottom((int) kGapBetweenRows);
         auto donateRow = area.removeFromBottom((int) kButtonsH);
@@ -158,17 +174,14 @@ public:
             close();  // click on the dimmed backdrop closes the panel
     }
 
-    bool keyPressed(const juce::KeyPress& key) override
-    {
-        if (key == juce::KeyPress::escapeKey)
-        {
-            close();
-            return true;
-        }
-        return false;
-    }
-
 private:
+    void requestClose() override { close(); }
+
+    struct MaintainerLink : juce::TextButton
+    {
+        MaintainerLink() : juce::TextButton("Maintainer on GitHub: eternalyouthy") {}
+        void paintButton(juce::Graphics&, bool, bool) override {}
+    };
     // Card height follows the text, so the buttons sit right under it at any width.
     static constexpr float kPad = 24.0f, kHeaderH = 44.0f, kRowH = 22.0f, kButtonsH = 34.0f, kGapAboveButtons = 18.0f;
     static constexpr float kGapBetweenRows = 10.0f;
@@ -217,6 +230,7 @@ private:
 
     std::function<Palette()> paletteOf;
     std::function<void()> onClose;
+    MaintainerLink maintainerBtn;
     juce::TextButton fullVersionBtn { "Buy the full version via Telegram" };
     juce::TextButton coffeeBtn { "Buy me a coffee" };
     juce::TextButton donateRubBtn { "Donate (RUB/CIS)" };

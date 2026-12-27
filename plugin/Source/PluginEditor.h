@@ -10,6 +10,8 @@
 #include "SearchHistory.h"
 #include "SystemAudioRecorder.h"
 #include "PlaybackDevice.h"
+#include "A11y/AccessibleToggleButton.h"
+#include "A11y/ScreenReaderAnnouncer.h"
 
 namespace sf
 {
@@ -20,13 +22,20 @@ class FullVersionOverlay;  // SFFullVersion.h
 class PlayPauseButton : public juce::Button
 {
 public:
-    PlayPauseButton() : juce::Button("PlayPause") {}
+    PlayPauseButton() : juce::Button("Preview") { setWantsKeyboardFocus(true); }
+
+    void setPreviewName(const juce::String& name)
+    {
+        previewName = name;
+        updateAccessibleTitle();
+    }
 
     void setPlaying(bool shouldBePlaying)
     {
         if (playing != shouldBePlaying)
         {
             playing = shouldBePlaying;
+            updateAccessibleTitle();
             repaint();
         }
     }
@@ -115,6 +124,9 @@ public:
     }
 
 private:
+    void updateAccessibleTitle() { setTitle((playing ? "Pause " : "Play ") + previewName); }
+
+    juce::String previewName { "preview" };
     bool playing { false };
     bool recommended { false };
     int arrow { 0 };
@@ -288,6 +300,7 @@ public:
 
     void paint(juce::Graphics&) override;
     void resized() override;
+    bool keyPressed(const juce::KeyPress&) override;
 
     // FileDragAndDropTarget
     bool isInterestedInFileDrag(const juce::StringArray& files) override;
@@ -297,6 +310,8 @@ public:
 
     // ListBoxModel
     int getNumRows() override;
+    juce::String getNameForRow(int row) override;
+    void returnKeyPressed(int row) override;
     void paintListBoxItem(int rowNumber, juce::Graphics& g, int width, int height, bool rowIsSelected) override;
     juce::Component* refreshComponentForRow(int rowNumber, bool isRowSelected, juce::Component* existingComponentToUpdate) override;
     void listBoxItemDoubleClicked(int row, const juce::MouseEvent&) override;
@@ -315,6 +330,9 @@ private:
         juce::String synth { "serum1" };
         juce::String path;
         bool enabled { true };
+        int presetCount { -1 };
+
+        juce::String accessibleTitle() const;
     };
 
     // Where a query comes from (drop zone title, search history). Empty kind = a plain sample.
@@ -356,6 +374,8 @@ private:
     juce::Rectangle<int> getDropZoneTitleBounds() const;
     void onSelectionChanged(bool isFinal);
     void switchTab(ActiveTab tab);
+    void configureKeyboardFocus();
+    void setControlVisible(juce::Component& control, bool visible, juce::Component& fallback);
     void showAbout(bool shouldShow);
     void updateFullVersionNotice();  // once a second: shows the notice when it is due and nothing is going on
     void showFullVersionNotice(bool shouldShow);
@@ -407,6 +427,7 @@ private:
                                  const juce::String& silentMessage);
     void populateLocalDefaults();
     void addOrUpdateLibrary(const juce::String& name, const juce::String& synth, const juce::String& path, bool enabled);
+    void countLibraryPresets(const LibraryEntry& entry);
     void addExistingFolderInteractive();
     void createNewFolderInteractive();
     void toggleLibraryEnabled(int row, bool enabled);
@@ -439,13 +460,27 @@ private:
     std::shared_ptr<std::atomic<bool>> pollBusy { std::make_shared<std::atomic<bool>>(false) };
     std::shared_ptr<std::atomic<bool>> restartBusy { std::make_shared<std::atomic<bool>>(false) };
     std::shared_ptr<ConfigSaves> configSaves { std::make_shared<ConfigSaves>() };
-    sf::LookAndFeel lookAndFeel;  // declared before every child component, destroyed after them
+    class EditorLookAndFeel : public sf::LookAndFeel
+    {
+    public:
+        void showMenu(juce::PopupMenu&, const juce::PopupMenu::Options&, const juce::String& title,
+                      std::function<void(int)> callback);
+        void preparePopupMenuWindow(juce::Component&) override;
+
+    private:
+        juce::String popupTitle;
+    };
+
+    EditorLookAndFeel lookAndFeel;  // declared before every child component, destroyed after them
+    a11y::Announcer announcer { *this };
     sf::ThemeToggle themeToggle;
     sf::InfoButton infoButton;  // opens the About panel, like the logo
     juce::TooltipWindow tooltipWindow { this, 500 };
 
     bool isDragOver { false };
     bool isIndexing { false };
+    bool indexRunAnnounced { false };
+    unsigned indexSpeechEpoch { 0 };
     bool isDraggingOut { false };
     bool configLoaded { false };
     bool configLoadBusy { false };
@@ -480,8 +515,8 @@ private:
     ClickListener statusClickListener;      // Error state: click the message to reveal server.log
     juce::Rectangle<int> statusArrowArea;   // between the error text and the Restart button
     juce::TextButton restartBackendBtn { "Restart" };
-    juce::TextButton searchTabBtn { "Search" };
-    juce::TextButton settingsTabBtn { "Libraries & Indexer" };
+    a11y::AccessibleTextToggle searchTabBtn { "Search" };
+    a11y::AccessibleTextToggle settingsTabBtn { "Libraries & Indexer" };
 
     // Search view controls
     PlayPauseButton inputPlayPauseBtn;
@@ -507,8 +542,8 @@ private:
     juce::Label volumeLabel { {}, "Vol:" };
     juce::Slider volumeSlider;
     juce::ComboBox synthFilterBox;
-    juce::ToggleButton excludeDrumsToggle { "Hide Drums" };
-    juce::ToggleButton excludeArpsToggle { "Hide Arps" };
+    a11y::AccessibleToggleButton excludeDrumsToggle { "Hide Drums" };
+    a11y::AccessibleToggleButton excludeArpsToggle { "Hide Arps" };
     juce::Label topKLabel { {}, "Top-K:" };
     juce::Slider topKSlider;
     juce::TextButton searchNowBtn { "Search" };
@@ -544,7 +579,7 @@ private:
     juce::TextButton startIndexBtn { "Start indexing" };
     bool pauseRequested { false };
     int indexedCount { 0 }, pendingCount { 0 };
-    juce::ToggleButton retryFailedToggle { "Retry failed" };
+    a11y::AccessibleToggleButton retryFailedToggle { "Retry failed" };
     juce::Rectangle<int> indexPanelBounds;  // the card behind speed, button, progress and status
 
     // Indexing speed: Half / Almost max / Maximum, left to right (same as in Setup)
@@ -562,7 +597,13 @@ private:
     double indexProgressValue { 0.0 };
     juce::ProgressBar indexProgressBar { indexProgressValue };
     juce::Label indexStatsLabel;
-    juce::TextEditor indexLogBox;
+    class IndexLog : public juce::TextEditor
+    {
+    public:
+        bool keyPressed(const juce::KeyPress&) override;
+        bool keyStateChanged(bool) override { return false; }
+    };
+    IndexLog indexLogBox;
 
     std::unique_ptr<juce::FileChooser> fileChooser;
 

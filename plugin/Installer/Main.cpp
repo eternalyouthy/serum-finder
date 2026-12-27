@@ -10,6 +10,7 @@
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
+#include <initializer_list>
 #include <memory>
 #include <string>
 #include <vector>
@@ -17,6 +18,9 @@
 #include "../Source/SFLogo.h"
 #include "../Source/SFAbout.h"
 #include "../Source/SFIndexSpeed.h"
+#include "A11y/A11yKeys.h"
+#include "A11y/AccessibleToggleButton.h"
+#include "A11y/ScreenReaderAnnouncer.h"
 #include "SetupI18n.h"
 
 #if JUCE_WINDOWS
@@ -2058,6 +2062,55 @@ const sf::Palette& paletteOf(const juce::Component& c)
 
 void styleButton(juce::Button& b, const juce::String& role) { b.getProperties().set(sf::kRole, role); }
 
+void setTabOrder(std::initializer_list<juce::Component*> controls)
+{
+    int order = 0;
+    for (auto* control : controls)
+    {
+        control->setExplicitFocusOrder(++order);
+        if (dynamic_cast<juce::Button*>(control) != nullptr || dynamic_cast<juce::ListBox*>(control) != nullptr)
+            control->setWantsKeyboardFocus(true);
+    }
+}
+
+void setAccessibleTitle(juce::Component& component, const juce::String& title)
+{
+    if (component.getTitle() == title)
+        return;
+    component.setTitle(title);
+    if (auto* handler = component.getAccessibilityHandler())
+        handler->notifyAccessibilityEvent(juce::AccessibilityEvent::titleChanged);
+}
+
+class AccessibleText final : public juce::Component
+{
+public:
+    AccessibleText() { setInterceptsMouseClicks(false, false); }
+
+    void setText(const juce::String& text)
+    {
+        setTitle(text);
+        setVisible(text.isNotEmpty());
+    }
+
+    std::unique_ptr<juce::AccessibilityHandler> createAccessibilityHandler() override
+    {
+        return std::make_unique<juce::AccessibilityHandler>(*this, juce::AccessibilityRole::staticText);
+    }
+};
+
+bool activateFocusedButton(const juce::KeyPress& key)
+{
+    if (a11y::is(key, juce::KeyPress::spaceKey))
+        if (auto* button = dynamic_cast<juce::Button*>(juce::Component::getCurrentlyFocusedComponent());
+            button != nullptr && button->isEnabled() && !button->isCurrentlyBlockedByAnotherModalComponent())
+        {
+            button->triggerClick();
+            return true;
+        }
+    return false;
+}
+
 juce::Font uiFont(float size, bool bold = false) { return juce::Font(juce::FontOptions(size, bold ? juce::Font::bold : juce::Font::plain)); }
 
 // One "label: path  [Change]" line with a found / missing dot.
@@ -2069,7 +2122,8 @@ public:
     PathRow(const juce::String& title, bool folder) : isFolder(folder)
     {
         caption = title;
-        changeBtn.setButtonText(tr("Change"));
+        lookAndFeelChanged();
+        changeBtn.setWantsKeyboardFocus(true);
         styleButton(changeBtn, sf::kGhost);
         changeBtn.onClick = [this] { if (onChange) onChange(); };
         addAndMakeVisible(changeBtn);
@@ -2078,9 +2132,11 @@ public:
     void setPath(const juce::String& p)
     {
         path = p.trim();
+        updateAccessibleTitle();
         repaint();
     }
     const juce::String& getPath() const { return path; }
+    juce::Component& firstControl() { return changeBtn; }
 
     void paint(juce::Graphics& g) override
     {
@@ -2100,15 +2156,30 @@ public:
     }
 
     void resized() override { changeBtn.setBounds(getLocalBounds().removeFromRight(84).reduced(0, 3)); }
-    void lookAndFeelChanged() override { changeBtn.setButtonText(tr("Change")); }
+    void lookAndFeelChanged() override
+    {
+        changeBtn.setButtonText(tr("Change"));
+        updateAccessibleTitle();
+    }
 
 private:
+    void updateAccessibleTitle()
+    {
+        setAccessibleTitle(changeBtn, trf("Change {0}: {1}", { tr(caption.toRawUTF8()),
+                           path.isEmpty() ? tr("Path not set") : path }));
+        const bool ok = path.isEmpty() || (isFolder ? juce::File(path).isDirectory() : juce::File(path).exists());
+        changeBtn.setDescription(ok ? juce::String() : tr("Path not found"));
+    }
+
     juce::String caption, path;
     bool isFolder;
     juce::TextButton changeBtn { "Change" };
 };
 
-class SetupPage;
+juce::String folderName(const PresetFolder& folder)
+{
+    return folder.name.isNotEmpty() ? folder.name : juce::File(folder.path).getFileName();
+}
 
 class FolderRow : public juce::Component
 {
@@ -2118,14 +2189,18 @@ public:
     FolderRow()
     {
         styleButton(removeBtn, sf::kLink);
-        removeBtn.setTooltip(tr("Remove this folder from the library"));
-        removeBtn.onClick = [this] { if (onRemove) onRemove(); };
+        removeBtn.setWantsKeyboardFocus(true);
+        removeBtn.onClick = [this] { if (auto remove = onRemove) remove(); };
         addAndMakeVisible(removeBtn);
     }
 
-    void setFolder(const PresetFolder& f)
+    void setFolder(const PresetFolder& f, bool onScreen, juce::ListBox& list)
     {
+        if (hasKeyboardFocus(true) && (!onScreen || f.path != folder.path))
+            list.grabKeyboardFocus();
         folder = f;
+        removeBtn.setWantsKeyboardFocus(onScreen);
+        lookAndFeelChanged();
         repaint();
     }
 
@@ -2148,7 +2223,7 @@ public:
         const bool exists = juce::File(folder.path).isDirectory();
         g.setColour(p.text);
         g.setFont(uiFont(14.0f, true));
-        g.drawText(folder.name.isNotEmpty() ? folder.name : juce::File(folder.path).getFileName(),
+        g.drawText(folderName(folder),
                    r.removeFromTop(r.getHeight() / 2), juce::Justification::bottomLeft, true);
         g.setColour(exists ? p.muted : p.warning);
         g.setFont(uiFont(12.0f));
@@ -2181,7 +2256,18 @@ public:
     }
 
     void resized() override { removeBtn.setBounds(getLocalBounds().reduced(10, 9).removeFromRight(30)); }
-    void lookAndFeelChanged() override { removeBtn.setTooltip(tr("Remove this folder from the library")); }
+
+    std::unique_ptr<juce::AccessibilityHandler> createAccessibilityHandler() override
+    {
+        // ListBox exposes the named list item; this visual wrapper adds no second item.
+        return createIgnoredAccessibilityHandler(*this);
+    }
+
+    void lookAndFeelChanged() override
+    {
+        removeBtn.setTooltip(tr("Remove this folder from the library"));
+        setAccessibleTitle(removeBtn, trf("Remove folder {0}: {1}", { folderName(folder), folder.path }));
+    }
 
 private:
     PresetFolder folder;
@@ -2194,13 +2280,24 @@ public:
     void setStep(int s)
     {
         step = s;
+        lookAndFeelChanged();
         repaint();
+    }
+
+    void lookAndFeelChanged() override
+    {
+        setTitle(trf("Step {0} of {1}: {2}", { juce::String(step + 1), "3", stepNames()[step] }));
+    }
+
+    std::unique_ptr<juce::AccessibilityHandler> createAccessibilityHandler() override
+    {
+        return std::make_unique<juce::AccessibilityHandler>(*this, juce::AccessibilityRole::staticText);
     }
 
     void paint(juce::Graphics& g) override
     {
         const auto& p = paletteOf(*this);
-        const juce::StringArray names { tr("Setup"), tr("Install & index"), tr("Done") };
+        const auto names = stepNames();
         // The first step starts at the left edge, the last one ends at the right edge, and the
         // lines between them are equally long, whatever the language.
         constexpr float labelX = 30.0f;  // circle (24) + gap
@@ -2248,6 +2345,7 @@ public:
     }
 
 private:
+    static juce::StringArray stepNames() { return { tr("Setup"), tr("Install & index"), tr("Done") }; }
     int step = 0;
 };
 
@@ -2844,12 +2942,14 @@ class PythonBanner : public juce::Component,
                      public juce::SettableTooltipClient
 {
 public:
-    std::function<void()> onSetup, onInstallPython, onDownload, onRecheck;
+    std::function<void()> onSetup, onInstallPython, onDownload, onRecheck, onActionsHidden;
 
     PythonBanner()
     {
+        setFocusContainerType(FocusContainerType::focusContainer);
         for (auto* b : { &primaryBtn, &secondaryBtn })
             addChildComponent(b);
+        setTabOrder({ &primaryBtn, &secondaryBtn });
         styleButton(primaryBtn, sf::kPrimary);
         styleButton(secondaryBtn, sf::kGhost);
         progress.setPercentageDisplay(false);
@@ -2873,9 +2973,13 @@ public:
             detail.clear();
         }
         setTooltip(detail.isNotEmpty() ? (text + "\n" + detail) : text);
-        primaryBtn.setVisible(false);
-        secondaryBtn.setVisible(false);
-        progress.setVisible(busy);
+        const bool hasPrimary = !busy && (s == PythonEnvJob::State::NeedsSetup || s == PythonEnvJob::State::NoPython
+                                          || s == PythonEnvJob::State::Failed);
+        const bool hasSecondary = !busy && (s == PythonEnvJob::State::Failed
+#if JUCE_MAC || JUCE_WINDOWS
+                                            || s == PythonEnvJob::State::NoPython
+#endif
+        );
         if (!busy && s == PythonEnvJob::State::NeedsSetup)
             show(primaryBtn, tr("Install components"), onSetup);
         else if (!busy && s == PythonEnvJob::State::NoPython)
@@ -2893,6 +2997,16 @@ public:
             show(primaryBtn, tr("Try again"), onSetup);
             show(secondaryBtn, tr("Get Python 3.12"), onDownload);
         }
+        if (!hasPrimary && hasKeyboardFocus(true) && onActionsHidden)
+            onActionsHidden();
+        else if (!hasSecondary && secondaryBtn.hasKeyboardFocus(false) && primaryBtn.isShowing())
+            primaryBtn.grabKeyboardFocus();
+        primaryBtn.setVisible(hasPrimary);
+        secondaryBtn.setVisible(hasSecondary);
+        progress.setVisible(busy);
+        setAccessibleTitle(*this, trMessage(text));
+        setDescription(secondaryText());
+        progress.setTitle(trMessage(text));
         resized();
         repaint();
     }
@@ -2900,7 +3014,15 @@ public:
     void setDetail(const juce::String& d)
     {
         detail = d;
+        setDescription(secondaryText());
         repaint();
+    }
+
+    juce::Component* firstAction() { return primaryBtn.isVisible() ? &primaryBtn : nullptr; }
+
+    std::unique_ptr<juce::AccessibilityHandler> createAccessibilityHandler() override
+    {
+        return std::make_unique<juce::AccessibilityHandler>(*this, juce::AccessibilityRole::group);
     }
 
     bool isReady() const { return state == PythonEnvJob::State::Ready && !isBusy; }
@@ -2911,7 +3033,7 @@ public:
         const auto keepDetail = detail;
         setState(state, isBusy, rawMessage);
         if (isBusy)
-            detail = keepDetail;
+            setDetail(keepDetail);
     }
 
     void paint(juce::Graphics& g) override
@@ -2934,17 +3056,7 @@ public:
         g.drawText(trMessage(text), t.removeFromTop(t.getHeight() / 2 + 2), juce::Justification::bottomLeft, true);
         g.setColour(p.muted);
         g.setFont(uiFont(12.5f));
-        auto sub = detail.isNotEmpty() ? trMessage(detail)
-                                       : (state == PythonEnvJob::State::NoPython
-#if JUCE_MAC
-                                              ? tr("Downloads Python 3.12 just for Serum Finder (about 22 MB). No password needed.")
-#elif JUCE_WINDOWS
-                                              ? tr("Installs per-user, no admin needed. Or get it from python.org and press Check again.")
-#else
-                                              ? tr("Install Python 3.12 (3.10-3.14 work) and its venv module (python3-venv) with your package manager, then press Check again.")
-#endif
-                                              : (state == PythonEnvJob::State::Ready ? tr("Python and all components found.") : juce::String()));
-        g.drawText(sub, t, juce::Justification::topLeft, true);
+        g.drawText(secondaryText(), t, juce::Justification::topLeft, true);
     }
 
     void resized() override
@@ -2970,9 +3082,27 @@ public:
     }
 
 private:
+    juce::String secondaryText() const
+    {
+        if (detail.isNotEmpty())
+            return trMessage(detail);
+        if (state == PythonEnvJob::State::NoPython)
+        {
+#if JUCE_MAC
+            return tr("Downloads Python 3.12 just for Serum Finder (about 22 MB). No password needed.");
+#elif JUCE_WINDOWS
+            return tr("Installs per-user, no admin needed. Or get it from python.org and press Check again.");
+#else
+            return tr("Install Python 3.12 (3.10-3.14 work) and its venv module (python3-venv) with your package manager, then press Check again.");
+#endif
+        }
+        return state == PythonEnvJob::State::Ready ? tr("Python and all components found.") : juce::String();
+    }
+
     void show(juce::TextButton& b, const juce::String& label, std::function<void()>& action)
     {
         b.setButtonText(label);
+        setAccessibleTitle(b, label);
         b.onClick = [&action] { if (action) action(); };
         b.setVisible(true);
     }
@@ -2995,6 +3125,7 @@ public:
 
     SetupPage()
     {
+        setFocusContainerType(FocusContainerType::focusContainer);
         env = detectEnvironment();
         mergeExistingConfig(env);
 
@@ -3054,6 +3185,8 @@ public:
         errorLabel.setColour(juce::Label::textColourId, juce::Colours::transparentBlack);
         errorLabel.setJustificationType(juce::Justification::centredLeft);
         addAndMakeVisible(errorLabel);
+        addChildComponent(dawWarning);
+        addChildComponent(estimateText);
 
         styleButton(forceCloseBtn, sf::kDanger);
         forceCloseBtn.onClick = [this] { handleForceClose(); };
@@ -3071,7 +3204,10 @@ public:
         pyBanner.onInstallPython = [this] { runPythonJob(PythonEnvJob::Mode::InstallPython); };
         pyBanner.onRecheck = [this] { runPythonJob(PythonEnvJob::Mode::Check); };
         pyBanner.onDownload = [] { juce::URL("https://www.python.org/downloads/release/python-31210/").launchInDefaultBrowser(); };
+        pyBanner.onActionsHidden = [this] { s1Row.firstControl().grabKeyboardFocus(); };
         addAndMakeVisible(pyBanner);
+        setTabOrder({ &pyBanner, &s1Row, &s2Row, &addFolderBtn, &folderList, &forceCloseBtn,
+                      &vst3Row, &captureRow, &cfaToggle, &uninstallBtn, &installBtn });
 
         relabel();
         recount();
@@ -3084,7 +3220,42 @@ public:
 
     ~SetupPage() override { pyJob.reset(); }
 
+    std::unique_ptr<juce::AccessibilityHandler> createAccessibilityHandler() override
+    {
+        return std::make_unique<juce::AccessibilityHandler>(*this, juce::AccessibilityRole::group);
+    }
+
+    std::unique_ptr<juce::ComponentTraverser> createFocusTraverser() override
+    {
+        class SetupAccessibilityTraversal final : public juce::FocusTraverser
+        {
+        public:
+            explicit SetupAccessibilityTraversal(juce::Button& install) : button(install) {}
+
+            std::vector<juce::Component*> getAllComponents(juce::Component* parent) override
+            {
+                auto children = juce::FocusTraverser::getAllComponents(parent);
+                // JUCE's default accessibility traversal omits disabled components.
+                if (button.getParentComponent() == parent && button.isVisible() && !button.isEnabled())
+                    children.push_back(&button);
+                return children;
+            }
+
+        private:
+            juce::Button& button;
+        };
+
+        return std::make_unique<SetupAccessibilityTraversal>(installBtn);
+    }
+
     bool isPreparingPython() const { return pyJob != nullptr; }
+
+    juce::Component& firstControl()
+    {
+        if (auto* action = pyBanner.firstAction())
+            return *action;
+        return s1Row.firstControl();
+    }
 
     juce::String s1Plugin() const { return s1Row.getPath(); }
     juce::String s2Plugin() const { return s2Row.getPath(); }
@@ -3114,8 +3285,9 @@ public:
     {
         errorLabel.setText(trMessage(message), juce::dontSendNotification);
         errorLabel.setColour(juce::Label::textColourId, paletteOf(*this).danger);
-        forceCloseBtn.setVisible(showForceClose);
+        setForceCloseVisible(showForceClose);
         forceCloseBtn.setEnabled(true);
+        announcer.say(errorLabel.getText());
         resized();
         repaint();
     }
@@ -3124,7 +3296,8 @@ public:
     {
         errorLabel.setText(message, juce::dontSendNotification);
         errorLabel.setColour(juce::Label::textColourId, success ? paletteOf(*this).success : paletteOf(*this).danger);
-        forceCloseBtn.setVisible(false);
+        setForceCloseVisible(false);
+        announcer.say(message);
         resized();
         repaint();
     }
@@ -3132,7 +3305,7 @@ public:
     void clearError()
     {
         errorLabel.setText({}, juce::dontSendNotification);
-        forceCloseBtn.setVisible(false);
+        setForceCloseVisible(false);
         resized();
     }
 
@@ -3170,14 +3343,13 @@ public:
 
         g.setColour(p.warning);
         g.setFont(uiFont(12.5f));
-        g.drawText(tr("If your DAW or Serum Finder is open, close it before installing - leaving it open can cause bugs."),
-                   dawHintArea, juce::Justification::centredLeft, true);
+        g.drawText(dawWarning.getTitle(), dawHintArea, juce::Justification::centredLeft, true);
 
         g.setColour(p.border);
         g.fillRect(footerLine);
         g.setColour(p.muted);
         g.setFont(uiFont(13.0f));
-        g.drawText(summaryText(), summaryArea, juce::Justification::centredRight, true);
+        g.drawText(estimateText.getTitle(), summaryArea, juce::Justification::centredRight, true);
     }
 
     void resized() override
@@ -3222,16 +3394,64 @@ public:
         }
         errorLabel.setBounds(errRow);
         folderList.setBounds(r);
+        dawWarning.setBounds(dawHintArea);
+        estimateText.setBounds(summaryArea);
     }
 
 private:
+    void setForceCloseVisible(bool visible)
+    {
+        if (!visible && forceCloseBtn.hasKeyboardFocus(false))
+            vst3Row.firstControl().grabKeyboardFocus();
+        forceCloseBtn.setVisible(visible);
+    }
+
     int getNumRows() override { return env.folders.size(); }
     void paintListBoxItem(int, juce::Graphics&, int, int, bool) override {}
+
+    juce::String getNameForRow(int row) override
+    {
+        if (!juce::isPositiveAndBelow(row, env.folders.size()))
+            return {};
+        const auto& folder = env.folders.getReference(row);
+        const auto path = juce::File(folder.path).isDirectory() ? folder.path : tr("Folder not found: ") + folder.path;
+        const auto count = folder.presetCount >= 0 ? trf("{0} presets", { withThousands(folder.presetCount) })
+                                                   : tr("Preset count unavailable");
+        return folderName(folder) + ": " + path + ". " + count;
+    }
+
+    void selectedRowsChanged(int row) override
+    {
+        if (folderList.hasKeyboardFocus(false))
+            announcer.sayLatest(getNameForRow(row));
+    }
+
+    void deleteKeyPressed(int row) override { removeFolder(row); }
+
+    void removeFolder(int row)
+    {
+        if (!juce::isPositiveAndBelow(row, env.folders.size()))
+            return;
+        if (folderList.hasKeyboardFocus(true))
+        {
+            if (env.folders.size() == 1)
+                addFolderBtn.grabKeyboardFocus();
+            else
+                folderList.grabKeyboardFocus();
+        }
+        folderList.deselectAllRows();
+        env.folders.remove(row);
+        recount();
+        if (folderList.hasKeyboardFocus(false) && !env.folders.isEmpty())
+            folderList.selectRow(juce::jmin(row, env.folders.size() - 1));
+    }
 
     juce::Component* refreshComponentForRow(int row, bool, juce::Component* existing) override
     {
         if (row < 0 || row >= env.folders.size())
         {
+            if (existing != nullptr && existing->hasKeyboardFocus(true))
+                folderList.grabKeyboardFocus();
             delete existing;
             return nullptr;
         }
@@ -3241,11 +3461,11 @@ private:
             delete existing;
             comp = new FolderRow();
         }
-        comp->setFolder(env.folders[row]);
-        comp->onRemove = [this, row] {
-            env.folders.remove(row);
-            recount();
-        };
+        const auto view = folderList.getViewport()->getViewArea();
+        const int rowHeight = folderList.getRowHeight();
+        const bool onScreen = row * rowHeight < view.getBottom() && (row + 1) * rowHeight > view.getY();
+        comp->setFolder(env.folders.getReference(row), onScreen, folderList);
+        comp->onRemove = [this, row] { removeFolder(row); };
         return comp;
     }
 
@@ -3302,16 +3522,25 @@ private:
         total = 0;
         for (const auto& f : env.folders)
             total += juce::jmax(0, f.presetCount);
+        estimateText.setText(summaryText());
         folderList.updateContent();
         folderList.repaint();
+        updateFolderListDescription();
         updateInstallEnabled();
         repaint();
     }
 
     void updateInstallEnabled()
     {
-        installBtn.setEnabled(!installBusy && !env.folders.isEmpty() && pyBanner.isReady());
-        installBtn.setTooltip(pyBanner.isReady() ? juce::String() : tr("Set up Python first (see the banner above)"));
+        const bool enabled = !installBusy && !env.folders.isEmpty() && pyBanner.isReady();
+        if (!enabled && installBtn.hasKeyboardFocus(false))
+            firstControl().grabKeyboardFocus();
+        installBtn.setEnabled(enabled);
+        const auto pythonRequired = tr("Set up Python first (see the banner above)");
+        installBtn.setTooltip(pyBanner.isReady() ? juce::String() : pythonRequired);
+        installBtn.setDescription(installBusy ? tr("Installing...")
+                                  : !pyBanner.isReady() ? pythonRequired
+                                  : env.folders.isEmpty() ? tr("Add a preset folder before installing.") : juce::String());
     }
 
     void runPythonJob(PythonEnvJob::Mode mode)
@@ -3321,13 +3550,15 @@ private:
         pyJob->onLine = [safe](const juce::String& line) {
             juce::MessageManager::callAsync([safe, line] { if (safe != nullptr) safe->pyBanner.setDetail(line); });
         };
-        pyJob->onDone = [safe](PythonEnvJob::State st, const juce::String&, const juce::String& msg) {
-            juce::MessageManager::callAsync([safe, st, msg] {
+        pyJob->onDone = [safe, mode](PythonEnvJob::State st, const juce::String&, const juce::String& msg) {
+            juce::MessageManager::callAsync([safe, mode, st, msg] {
                 if (safe == nullptr)
                     return;
                 safe->pyJob.reset();
                 safe->pyBanner.setState(st, false, msg);
                 safe->updateInstallEnabled();
+                if (mode != PythonEnvJob::Mode::Check || st == PythonEnvJob::State::Failed)
+                    safe->announcer.say(trMessage(msg));
             });
         };
         const juce::String title = mode == PythonEnvJob::Mode::Check ? "Checking Python environment..."
@@ -3368,9 +3599,22 @@ private:
         });
     }
 
+    void updateFolderListDescription()
+    {
+        folderList.setDescription(env.folders.isEmpty()
+            ? tr("No preset folders yet - add the folders that contain your .fxp / .SerumPreset files.")
+            : tr("Use the arrow keys to select a folder and Delete to remove it."));
+    }
+
     void relabel()
     {
+        setTitle(tr("Setup"));
+        setAccessibleTitle(folderList, tr("Preset folders"));
+        updateFolderListDescription();
+        dawWarning.setText(tr("If your DAW or Serum Finder is open, close it before installing - leaving it open can cause bugs."));
+        estimateText.setText(summaryText());
         addFolderBtn.setButtonText(tr("+ Add folder"));
+        setAccessibleTitle(addFolderBtn, tr("Add a preset folder"));
         installBtn.setButtonText(installBusy ? tr("Installing...") : tr("Install"));
         uninstallBtn.setButtonText(tr("Uninstall"));
         forceCloseBtn.setButtonText(tr("Force close"));
@@ -3394,6 +3638,8 @@ private:
 
     void handleForceClose()
     {
+        if (forceCloseBtn.hasKeyboardFocus(false))
+            vst3Row.firstControl().grabKeyboardFocus();
         forceCloseBtn.setEnabled(false);
         juce::String summary;
         bool ok = true;
@@ -3409,16 +3655,18 @@ private:
 
     PathRow s1Row { "Serum 1", false }, s2Row { "Serum 2", false }, vst3Row { "Instrument", true },
         captureRow { "Capture (FX)", true };
-    juce::ToggleButton cfaToggle { "Allow Python renderer in Windows Defender Controlled Folder Access" };
+    a11y::AccessibleToggleButton cfaToggle { "Allow Python renderer in Windows Defender Controlled Folder Access" };
     juce::ListBox folderList;
     juce::TextButton addFolderBtn { "+ Add folder" }, installBtn { "Install" }, uninstallBtn { "Uninstall" };
     juce::TextButton forceCloseBtn { "Force close" };
     juce::Label errorLabel;
+    AccessibleText dawWarning, estimateText;
     juce::Rectangle<int> pluginsTitle, foldersTitle, destTitle, dawHintArea, footerLine, summaryArea;
     std::unique_ptr<juce::FileChooser> chooser;
     int total = 0, alreadyIndexed = 0, recountSeq = 0;
     bool indexCounted = false;
     bool installBusy = false;
+    a11y::Announcer announcer { *this };
     PythonBanner pyBanner;
     std::unique_ptr<PythonEnvJob> pyJob;
 };
@@ -3454,6 +3702,8 @@ public:
     {
         progressBar.setPercentageDisplay(false);
         addAndMakeVisible(progressBar);
+        for (auto* text : { &indexHeading, &indexDetails, &indexTiming, &indexCurrent, &indexStatus })
+            addChildComponent(text);
         styleButton(pauseBtn, sf::kGhost);
         pauseBtn.onClick = [this] { if (onPauseResume) onPauseResume(); };
         addAndMakeVisible(pauseBtn);
@@ -3478,17 +3728,29 @@ public:
         }
         infoBtn.onClick = [this] { if (onSpeedInfo) onSpeedInfo(); };
         addAndMakeVisible(infoBtn);
+        setTabOrder({ &infoBtn, &speedBtns[0], &speedBtns[1], &speedBtns[2], &laterBtn, &skipBtn, &pauseBtn });
         relabel();
     }
 
-    void setInstalledTo(const juce::String& dir) { installedTo = dir; repaint(); }
+    juce::Component& firstControl() { return infoBtn; }
+
+    void setInstalledTo(const juce::String& dir)
+    {
+        installedTo = dir;
+        updateAccessibleStatus();
+        repaint();
+    }
 
     void setSpeed(const juce::String& id)
     {
         speed = IndexSpeed::normalize(id);
         for (int i = 0; i < IndexSpeed::kIds.size(); ++i)
         {
-            styleButton(speedBtns[i], IndexSpeed::kIds[i] == speed ? sf::kPrimary : sf::kGhost);
+            const bool selected = IndexSpeed::kIds[i] == speed;
+            setAccessibleTitle(speedBtns[i], trf("Indexing speed: {0}", { speedBtns[i].getButtonText() })
+                               + (selected ? ", " + tr("selected") : juce::String()));
+            speedBtns[i].setDescription(IndexSpeed::effect(IndexSpeed::kIds[i]));
+            styleButton(speedBtns[i], selected ? sf::kPrimary : sf::kGhost);
             speedBtns[i].repaint();
         }
         repaint();
@@ -3496,17 +3758,23 @@ public:
 
     void setRunning(bool running)
     {
+        const bool wasPaused = paused;
         paused = !running;
         pausing = false;
         pauseBtn.setEnabled(true);
         skipBtn.setEnabled(true);
-        pauseBtn.setButtonText(running ? tr("Pause") : tr("Resume"));
+        updatePauseLabel();
         styleButton(pauseBtn, running ? sf::kGhost : sf::kPrimary);
+        if (running && laterBtn.hasKeyboardFocus(false))
+            pauseBtn.grabKeyboardFocus();
         laterBtn.setVisible(!running);
         if (running && progress < 0.0)
             progress = -1.0;
         if (!running)
             waitingForSpeed = false;
+        updateAccessibleStatus();
+        if (wasPaused && running)
+            announcer.say(indexHeading.getTitle());
         pauseBtn.repaint();
         repaint();
     }
@@ -3515,9 +3783,12 @@ public:
     void setPausing()
     {
         pausing = true;
+        if (pauseBtn.hasKeyboardFocus(false) || skipBtn.hasKeyboardFocus(false))
+            firstControl().grabKeyboardFocus();
         pauseBtn.setEnabled(false);
         skipBtn.setEnabled(false);
-        pauseBtn.setButtonText(tr("Pausing\xe2\x80\xa6"));
+        updatePauseLabel();
+        updateAccessibleStatus();
         repaint();
     }
 
@@ -3526,6 +3797,8 @@ public:
     void setError(const juce::String& message)
     {
         errorText = message;
+        updateAccessibleStatus();
+        announcer.say(indexStatus.getTitle());
         repaint();
     }
 
@@ -3538,6 +3811,7 @@ public:
         // rendered = done rendering, waiting for its CLAP embedding at the end of the round
         progress = p.total > 0 ? juce::jlimit(0.0, 1.0, (double) (p.indexed + p.rendered + p.failed) / p.total) : -1.0;
         etaText = eta;
+        updateAccessibleStatus();
         repaint();
     }
 
@@ -3549,7 +3823,7 @@ public:
 
         g.setColour(p.text);
         g.setFont(uiFont(22.0f, true));
-        g.drawText(paused ? tr("Indexing paused") : tr("Indexing your presets"), titleArea, juce::Justification::centredLeft);
+        g.drawText(indexHeading.getTitle(), titleArea, juce::Justification::centredLeft);
         g.setColour(p.muted);
         g.setFont(uiFont(14.0f));
         g.drawFittedText(tr("Every preset is played once through your Serum and fingerprinted, so the plugin can match "
@@ -3628,10 +3902,7 @@ public:
         };
         const bool finished = last.done;
         item(2, tr("Plugin installed"), trMessage(installedTo));
-        item(finished ? 2 : 1, tr("Index presets"),
-             last.total > 0 ? trf("{0} of {1} indexed", { withThousands(last.indexed), withThousands(last.total) }) +
-                                  (last.failed > 0 ? trf(" \xc2\xb7 {0} could not be rendered", { juce::String(last.failed) }) : juce::String())
-                            : tr("Scanning preset folders..."));
+        item(finished ? 2 : 1, tr("Index presets"), indexedText());
 #if JUCE_MAC
         item(finished ? 2 : 0, tr("Ready to use in any VST3 / AU DAW"), "");
 #else
@@ -3643,7 +3914,7 @@ public:
         g.drawText(progress >= 0.0 ? juce::String(juce::roundToInt(progress * 100.0)) + "%" : "", infoArea, juce::Justification::centredLeft);
         g.setColour(halted ? p.warning : p.muted);
         g.setFont(uiFont(13.0f, halted));
-        g.drawText(pausing ? tr("Pausing\xe2\x80\xa6") : (paused ? tr("Paused") : etaText), infoArea, juce::Justification::centredRight);
+        g.drawText(timingText(), infoArea, juce::Justification::centredRight);
         g.setColour(p.muted);
         g.setFont(uiFont(13.0f));
         if (errorText.isEmpty() && !halted)
@@ -3652,7 +3923,7 @@ public:
         if (errorText.isNotEmpty())
         {
             g.setColour(p.danger);
-            g.drawFittedText(trMessage(errorText), statusArea.withHeight(40), juce::Justification::topLeft, 2);
+            g.drawFittedText(indexStatus.getTitle(), statusArea.withHeight(40), juce::Justification::topLeft, 2);
         }
         else if (halted)
         {
@@ -3664,9 +3935,7 @@ public:
             g.fillRoundedRectangle(strip.removeFromLeft(4).toFloat(), 2.0f);
             g.setColour(p.text);
             g.setFont(uiFont(13.0f, true));
-            g.drawText(pausing ? tr("Pausing\xe2\x80\xa6 stopping the presets in progress.")
-                               : tr("Indexing is paused. Progress is saved \xe2\x80\x94 press Resume to continue."),
-                       strip.reduced(12, 0), juce::Justification::centredLeft, true);
+            g.drawText(indexStatus.getTitle(), strip.reduced(12, 0), juce::Justification::centredLeft, true);
         }
     }
 
@@ -3713,26 +3982,68 @@ public:
         currentArea = r.removeFromTop(20);
         r.removeFromTop(6);
         statusArea = r.removeFromTop(34);
+        indexHeading.setBounds(titleArea);
+        indexDetails.setBounds(checklistArea);
+        indexTiming.setBounds(infoArea);
+        indexCurrent.setBounds(currentArea);
+        indexStatus.setBounds(statusArea);
     }
+
+    void announcePaused() { announcer.say(indexStatus.getTitle()); }
 
     double progress = -1.0;
 
 private:
+    juce::String indexedText() const
+    {
+        if (last.total <= 0)
+            return tr("Scanning preset folders...");
+        return trf("{0} of {1} indexed", { withThousands(last.indexed), withThousands(last.total) })
+             + (last.failed > 0 ? trf(" \xc2\xb7 {0} could not be rendered", { juce::String(last.failed) }) : juce::String());
+    }
+
+    juce::String timingText() const
+    {
+        return pausing ? tr("Pausing\xe2\x80\xa6") : (paused ? tr("Paused") : etaText);
+    }
+
+    void updateAccessibleStatus()
+    {
+        indexHeading.setText(paused ? tr("Indexing paused") : tr("Indexing your presets"));
+        indexDetails.setText(tr("Plugin installed") + (installedTo.isEmpty() ? juce::String() : ". " + trMessage(installedTo))
+                             + ". " + indexedText());
+        indexTiming.setText(paused || pausing ? juce::String() : timingText());
+        indexCurrent.setText(errorText.isEmpty() && !paused && !pausing ? last.current : juce::String());
+        indexStatus.setText(errorText.isNotEmpty() ? trMessage(errorText)
+                           : pausing ? tr("Pausing\xe2\x80\xa6 stopping the presets in progress.")
+                           : paused ? tr("Indexing is paused. Progress is saved \xe2\x80\x94 press Resume to continue.") : juce::String());
+    }
+
+    void updatePauseLabel()
+    {
+        pauseBtn.setButtonText(pausing ? tr("Pausing\xe2\x80\xa6") : (paused ? tr("Resume") : tr("Pause")));
+        setAccessibleTitle(pauseBtn, pauseBtn.getButtonText());
+    }
+
     void relabel()
     {
         for (int i = 0; i < IndexSpeed::kIds.size(); ++i)
             speedBtns[i].setButtonText(IndexSpeed::label(IndexSpeed::kIds[i]));
         infoBtn.setTooltip(tr("How the speed is chosen"));
-        pauseBtn.setButtonText(pausing ? tr("Pausing\xe2\x80\xa6") : (paused ? tr("Resume") : tr("Pause")));
+        setAccessibleTitle(infoBtn, infoBtn.getTooltip());
+        setAccessibleTitle(progressBar, tr("Index presets"));
+        updatePauseLabel();
         skipBtn.setButtonText(tr("Continue anyway"));
         skipBtn.setTooltip(tr("Stop indexing and use the plugin with the presets indexed so far"));
         laterBtn.setButtonText(tr("Close and finish later"));
+        updateAccessibleStatus();
         setSpeed(speed);
         resized();
     }
 
     static constexpr int kRowH = 42;
     juce::ProgressBar progressBar { progress };
+    AccessibleText indexHeading, indexDetails, indexTiming, indexCurrent, indexStatus;
     juce::TextButton pauseBtn, skipBtn, laterBtn;
     juce::TextButton speedBtns[3];
     InfoButton infoBtn;
@@ -3741,6 +4052,7 @@ private:
     juce::Rectangle<int> titleArea, descArea, speedLabelArea, speedHintArea, speedCaptionArea, bannerArea, checklistArea, infoArea,
         currentArea, statusArea;
     bool paused = false, pausing = false, waitingForSpeed = false;
+    a11y::Announcer announcer { *this };
 };
 
 // ---------------------------------------------------------------- Step 3
@@ -3754,8 +4066,13 @@ public:
         finishBtn.setButtonText(tr("Finish"));
         styleButton(finishBtn, sf::kPrimary);
         finishBtn.onClick = [this] { if (onFinish) onFinish(); };
+        finishBtn.setWantsKeyboardFocus(true);
         addAndMakeVisible(finishBtn);
+        addChildComponent(readyStatus);
+        lookAndFeelChanged();
     }
+
+    juce::Component& firstControl() { return finishBtn; }
 
     // total > 0 means indexing was cut short with "Continue anyway".
     void setSummary(int indexed, int skipped, int total = 0)
@@ -3763,6 +4080,7 @@ public:
         nIndexed = indexed;
         nSkipped = skipped;
         nTotal = total;
+        lookAndFeelChanged();
         repaint();
     }
 
@@ -3776,7 +4094,11 @@ public:
                              : juce::String());
     }
 
-    void lookAndFeelChanged() override { finishBtn.setButtonText(tr("Finish")); }
+    void lookAndFeelChanged() override
+    {
+        finishBtn.setButtonText(tr("Finish"));
+        readyStatus.setText(tr("Serum Finder is ready") + ". " + summary());
+    }
 
     void paint(juce::Graphics& g) override
     {
@@ -3855,19 +4177,23 @@ public:
 
     void resized() override
     {
-        auto footer = getLocalBounds().reduced(28, 18).removeFromBottom(44);
+        auto contentArea = getLocalBounds().reduced(28, 18);
+        auto footer = contentArea.removeFromBottom(44);
         finishBtn.setBounds(footer.removeFromRight(130).reduced(0, 4));
+        contentArea.removeFromTop(16 + 64 + 16);
+        readyStatus.setBounds(contentArea.removeFromTop(34 + 22));
     }
 
 private:
     juce::TextButton finishBtn;
+    AccessibleText readyStatus;
     int nIndexed = 0, nSkipped = 0, nTotal = 0;
 };
 } // namespace
 
 // ---------------------------------------------------------------- Shell
 // In-window confirmation card drawn over a dimmed installer (instead of a separate OS-styled
-// AlertWindow): follows the light / dark palette, Esc = the safe button, Enter = the primary one.
+// AlertWindow): follows the light / dark palette, Esc = safe action, Enter = focused button.
 class ConfirmOverlay : public juce::Component
 {
 public:
@@ -3884,7 +4210,8 @@ public:
 
     ConfirmOverlay()
     {
-        setWantsKeyboardFocus(true);
+        setFocusContainerType(FocusContainerType::keyboardFocusContainer);
+        setTabOrder({ &primaryBtn, &secondaryBtn });
         primaryBtn.getProperties().set(sf::kRole, sf::kPrimary);
         secondaryBtn.getProperties().set(sf::kRole, sf::kDanger);
         primaryBtn.onClick = [this] { finish(true); };
@@ -3893,27 +4220,50 @@ public:
         addChildComponent(secondaryBtn);
     }
 
-    // `done(true)` for the primary button / Enter / Esc / click outside, `done(false)` for secondary.
-    void show(const Spec& s, std::function<void(bool primaryChosen)> done)
+    // The safe action is also used for Escape and backdrop clicks.
+    void show(const Spec& s, std::function<void(bool primaryChosen)> done, juce::Component& fallback)
     {
+        restoreFocus = juce::Component::getCurrentlyFocusedComponent();
+        fallbackFocus = &fallback;
         spec = s;
         onDone = std::move(done);
+        setTitle(spec.title);
+        setDescription(spec.message);
         primaryBtn.setButtonText(tr(spec.primary.toRawUTF8()));
         secondaryBtn.setButtonText(tr(spec.secondary.toRawUTF8()));
+        primaryBtn.setDescription(spec.title + ". " + spec.message);
+        secondaryBtn.setDescription(spec.title + ". " + spec.message);
         secondaryBtn.setVisible(spec.secondary.isNotEmpty());
-        setVisible(true);
-        toFront(true);
+        enterModalState(false);
+        toFront(false);
         resized();
         repaint();
-        grabKeyboardFocus();
+        if (primaryBtn.isShowing())
+            primaryBtn.grabKeyboardFocus();
     }
 
     bool isShowing() const { return isVisible(); }
 
     void dismiss()
     {
+        if (!isVisible())
+            return;
+        exitModalState(0);
+        auto* target = restoreFocus.getComponent();
+        if (target == nullptr || !target->isShowing() || !target->isEnabled() || !target->getWantsKeyboardFocus()
+            || target->isCurrentlyBlockedByAnotherModalComponent() || isParentOf(target))
+            target = fallbackFocus.getComponent();
+        if (target != nullptr && target->isShowing() && target->isEnabled() && !target->isCurrentlyBlockedByAnotherModalComponent())
+            target->grabKeyboardFocus();
         setVisible(false);
         onDone = nullptr;
+        restoreFocus = nullptr;
+        fallbackFocus = nullptr;
+    }
+
+    std::unique_ptr<juce::AccessibilityHandler> createAccessibilityHandler() override
+    {
+        return std::make_unique<juce::AccessibilityHandler>(*this, juce::AccessibilityRole::dialogWindow);
     }
 
     void paint(juce::Graphics& g) override
@@ -3993,13 +4343,26 @@ public:
 
     bool keyPressed(const juce::KeyPress& k) override
     {
-        if (k == juce::KeyPress::escapeKey || k == juce::KeyPress::returnKey)
+        if (a11y::is(k, juce::KeyPress::escapeKey) || a11y::is(k, juce::KeyPress::returnKey))
         {
             finish(true);
             return true;
         }
-        return true;  // modal: swallow everything else
+        if (a11y::is(k, juce::KeyPress::tabKey) || a11y::is(k, juce::KeyPress::tabKey, false, false, true))
+        {
+            if (auto* focused = juce::Component::getCurrentlyFocusedComponent(); isParentOf(focused))
+                focused->moveKeyboardFocusToSibling(!k.getModifiers().isShiftDown());
+            else
+                primaryBtn.grabKeyboardFocus();
+        }
+        else
+        {
+            activateFocusedButton(k);
+        }
+        return true;
     }
+
+    bool keyStateChanged(bool) override { return true; }
 
 private:
     static constexpr int kPad = 24;
@@ -4026,11 +4389,13 @@ private:
     {
         if (!isVisible())
             return;
-        setVisible(false);
-        if (auto cb = std::move(onDone))
+        auto cb = std::move(onDone);
+        dismiss();
+        if (cb)
             cb(primaryChosen);
     }
 
+    juce::Component::SafePointer<juce::Component> restoreFocus, fallbackFocus;
     Spec spec;
     std::function<void(bool)> onDone;
     juce::TextButton primaryBtn, secondaryBtn;
@@ -4044,10 +4409,14 @@ public:
     LogoLink() : juce::Button("About Serum Finder")
     {
         setMouseCursor(juce::MouseCursor::PointingHandCursor);
-        setTooltip(tr("About Serum Finder"));
+        lookAndFeelChanged();
     }
 
-    void lookAndFeelChanged() override { setTooltip(tr("About Serum Finder")); }
+    void lookAndFeelChanged() override
+    {
+        setTooltip(tr("About Serum Finder"));
+        setAccessibleTitle(*this, getTooltip());
+    }
 
     void paintButton(juce::Graphics& g, bool highlighted, bool down) override
     {
@@ -4089,17 +4458,18 @@ public:
 
         themeToggle.onClick = [this] {
             lf.setDark(!lf.isDark());
+            updateHeaderLabels();
             sendLookAndFeelChange();
             repaint();
         };
-        themeToggle.setTooltip(tr("Switch light / dark theme"));
         addAndMakeVisible(themeToggle);
-        langButton.setTooltip(tr("Language"));
         langButton.onClick = [this] { showLanguageMenu(); };
         addAndMakeVisible(langButton);
         logoLink.onClick = [this] { showAbout(true); };
         addAndMakeVisible(logoLink);
         addAndMakeVisible(stepper);
+        setTabOrder({ &logoLink, &langButton, &themeToggle, &stepper, &setup, &indexPage, &done });
+        updateHeaderLabels();
 
         setup.onInstall = [this] { install(); };
         setup.onUninstall = [this] { uninstall(); };
@@ -4151,6 +4521,8 @@ public:
     int indexedSoFar() const { return lastProgress.indexed; }
     int totalPresets() const { return lastProgress.total; }
 
+    bool keyPressed(const juce::KeyPress& key) override { return activateFocusedButton(key); }
+
     void paint(juce::Graphics& g) override
     {
         const auto& p = lf.palette();
@@ -4195,8 +4567,13 @@ public:
             // Deferred: called from inside the overlay's own click / key handlers.
             juce::Component::SafePointer<InstallerContentComponent> safe(this);
             juce::MessageManager::callAsync([safe] {
-                if (safe != nullptr)
+                if (safe != nullptr && safe->about != nullptr)
+                {
+                    safe->about->exitModalState(0);
+                    if (safe->logoLink.isShowing() && !safe->dialog.isShowing())
+                        safe->logoLink.grabKeyboardFocus();
                     safe->about.reset();
+                }
             });
             return;
         }
@@ -4208,11 +4585,15 @@ public:
                                                            if (safe != nullptr)
                                                                safe->showAbout(false);
                                                        });
-            addAndMakeVisible(*about);
+            about->setFocusContainerType(FocusContainerType::keyboardFocusContainer);
+            about->setWantsKeyboardFocus(false);
+            about->setTitle(tr("About Serum Finder"));
+            addChildComponent(*about);
         }
         about->setBounds(getLocalBounds());
-        about->toFront(true);
-        about->grabKeyboardFocus();
+        if (!about->isCurrentlyModal(false))
+            about->enterModalState(true);
+        about->toFront(false);
     }
 
     void requestClose(std::function<void()> closeNow)
@@ -4226,7 +4607,7 @@ public:
             s.message = tr("Closing now stops the Python setup. You can run it again next time.");
             s.primary = "Keep installing";
             s.secondary = "Close anyway";
-            dialog.show(s, [closeNow](bool keep) { if (!keep) closeNow(); });
+            dialog.show(s, [closeNow](bool keep) { if (!keep) closeNow(); }, activeFirstControl());
             return;
         }
         if (!isIndexing())
@@ -4241,7 +4622,7 @@ public:
                         { withThousands(indexedSoFar()), withThousands(totalPresets()) });
         s.primary = "Keep indexing";
         s.secondary = "Close anyway";
-        dialog.show(s, [closeNow](bool keep) { if (!keep) closeNow(); });
+        dialog.show(s, [closeNow](bool keep) { if (!keep) closeNow(); }, activeFirstControl());
     }
 
     void previewSpeedInfo() { showSpeedInfo(); }
@@ -4261,10 +4642,20 @@ public:
         s.message = "Closing now stops the Python setup. You can run it again next time.";
         s.primary = "Keep installing";
         s.secondary = "Close anyway";
-        dialog.show(s, [](bool) {});
+        dialog.show(s, [](bool) {}, activeFirstControl());
     }
 
 private:
+    void updateHeaderLabels()
+    {
+        themeToggle.setTooltip(tr("Switch light / dark theme"));
+        setAccessibleTitle(themeToggle, themeToggle.getTooltip());
+        themeToggle.setDescription(lf.isDark() ? tr("Dark theme") : tr("Light theme"));
+        langButton.setTooltip(tr("Language"));
+        setAccessibleTitle(langButton, langButton.getTooltip());
+        langButton.setDescription(sfi18n::isRussian() ? tr("Russian") : tr("English"));
+    }
+
     void showLanguageMenu()
     {
         juce::PopupMenu m;
@@ -4283,8 +4674,7 @@ private:
     {
         sfi18n::setRussian(russian);
         sf::saveLanguagePreference(russian ? "ru" : "en");
-        themeToggle.setTooltip(tr("Switch light / dark theme"));
-        langButton.setTooltip(tr("Language"));
+        updateHeaderLabels();
         sendLookAndFeelChange();  // every page relabels its buttons in lookAndFeelChanged()
         if (lastProgress.total > 0 && runner != nullptr)
             onProgress(lastProgress);  // ETA text in the new language
@@ -4302,15 +4692,46 @@ private:
         s.message = IndexSpeed::explanation();
         s.primary = "Got it";
         s.width = 600;
-        dialog.show(s, [](bool) {});
+        dialog.show(s, [](bool) {}, activeFirstControl());
     }
 
-    void showStep(int s)
+    juce::Component& activeFirstControl()
     {
+        if (activeStep == 0)
+            return setup.firstControl();
+        if (activeStep == 1)
+            return indexPage.firstControl();
+        return done.firstControl();
+    }
+
+    void showStep(int s, const juce::String& result = {})
+    {
+        juce::Component* pages[] { &setup, &indexPage, &done };
+        const auto previous = activeStep;
+        activeStep = s;
+        pageAnnouncer.clear();
         stepper.setStep(s);
-        setup.setVisible(s == 0);
-        indexPage.setVisible(s == 1);
-        done.setVisible(s == 2);
+        pages[s]->setVisible(true);
+        if (previous != s && pages[previous]->hasKeyboardFocus(true))
+            activeFirstControl().grabKeyboardFocus();
+        for (int i = 0; i < 3; ++i)
+            if (i != s)
+                pages[i]->setVisible(false);
+
+        juce::Component::SafePointer<InstallerContentComponent> safe(this);
+        juce::MessageManager::callAsync([safe, s, result] {
+            if (safe == nullptr || safe->activeStep != s || safe->dialog.isShowing() || safe->about != nullptr)
+                return;
+            auto& target = safe->activeFirstControl();
+            if (target.isShowing() && target.isEnabled())
+            {
+                target.grabKeyboardFocus();
+                auto text = safe->stepper.getTitle();
+                if (result.isNotEmpty())
+                    text += ". " + result;
+                safe->pageAnnouncer.say(text);
+            }
+        });
     }
 
     void install()
@@ -4345,7 +4766,7 @@ private:
         s.kind = ok ? ConfirmOverlay::Kind::info : ConfirmOverlay::Kind::error;
         s.title = ok ? tr("Uninstalled") : tr("Uninstall failed");
         s.message = trMessage(msg) + (ok ? tr("\n\nYour preset index in the project folder was kept.") : juce::String());
-        dialog.show(s, [](bool) {});
+        dialog.show(s, [](bool) {}, activeFirstControl());
     }
 
     void startIndexing()
@@ -4392,7 +4813,7 @@ private:
             if (safe == nullptr || keep)
                 return;
             safe->finishEarly();
-        });
+        }, activeFirstControl());
     }
 
     void finishEarly()
@@ -4413,7 +4834,7 @@ private:
     {
         skipToDone = false;
         done.setSummary(lastProgress.indexed, lastProgress.failed, lastProgress.total);
-        showStep(2);
+        showStep(2, tr("Installation complete.") + " " + done.summary());
     }
 
     void onProgress(const IndexRunner::Progress& p)
@@ -4439,7 +4860,7 @@ private:
             skipToDone = false;
             dialog.dismiss();
             done.setSummary(lastProgress.indexed, lastProgress.failed);
-            showStep(2);
+            showStep(2, tr("Installation complete.") + " " + tr("Indexing complete.") + " " + done.summary());
             return;
         }
         if (skipToDone)
@@ -4448,7 +4869,9 @@ private:
             return;
         }
         indexPage.setRunning(false);
-        if (!paused)
+        if (paused)
+            indexPage.announcePaused();
+        else
             indexPage.setError(message);
     }
 
@@ -4462,12 +4885,14 @@ private:
     std::unique_ptr<sf::AboutOverlay> about;  // shown over everything when the logo is clicked
     juce::TooltipWindow tooltipWindow { this, 500 };
     Stepper stepper;
+    a11y::Announcer pageAnnouncer { stepper };
     SetupPage setup;
     IndexPage indexPage;
     DonePage done;
     ConfirmOverlay dialog;  // declared last-ish so it is created after the pages and sits above them
     std::unique_ptr<IndexRunner> runner;
     IndexRunner::Progress lastProgress;
+    int activeStep = 0;
     bool skipToDone = false;
 };
 
