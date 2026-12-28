@@ -254,6 +254,8 @@ private:
         const juce::StringArray synths { "Serum 1-2", "Omnisphere", "Nexus", "Analog Lab", "Pigments", "Vital",
                                          "Phase Plant", "Sylenth1", "Spire", "Diva", "ANA 2", "Hive", "Bazille",
                                          "ACE", "Surge XT", "ElectraX" };
+        if (paragraphs != nullptr)
+            paragraphs->add(synths.joinIntoString(", ").replace("Serum 1-2", "Serum 1, Serum 2"));
         int y = area.getY();
         auto layoutPills = [&](float fontSize, int padding, juce::Graphics* target) {
             const juce::Font font(juce::FontOptions { fontSize });

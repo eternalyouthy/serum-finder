@@ -122,20 +122,46 @@ void copyPresetPath(juce::Component& editor, const juce::String& path)
 } // namespace
 
 template <typename Base>
+bool SerumFinderAudioProcessorEditor::KeyboardListBox<Base>::navigate(const juce::KeyPress& key, int current)
+{
+    using K = juce::KeyPress;
+    auto* model = this->getListBoxModel();
+    const int count = model != nullptr ? model->getNumRows() : 0;
+    if (count == 0)
+        return false;
+    const auto mods = key.getModifiers();
+    const bool endpoint = !mods.isAltDown() && !mods.isShiftDown();
+    int target = -1;
+    if (endpoint && key.isKeyCode(K::homeKey))
+        target = 0;
+    else if (endpoint && key.isKeyCode(K::endKey))
+        target = count - 1;
+    else if (a11y::is(key, K::upKey) || a11y::is(key, K::downKey)
+             || a11y::is(key, K::pageUpKey) || a11y::is(key, K::pageDownKey))
+    {
+        const bool up = key.isKeyCode(K::upKey) || key.isKeyCode(K::pageUpKey);
+        const int step = key.isKeyCode(K::pageUpKey) || key.isKeyCode(K::pageDownKey)
+                       ? juce::jmax(1, this->getNumRowsOnScreen()) : 1;
+        target = current < 0 ? (up ? count - 1 : 0) : juce::jlimit(0, count - 1, current + (up ? -step : step));
+    }
+    else if (const auto initial = a11y::searchCharacter(key))
+    {
+        const bool reverse = key.getModifiers().isShiftDown();
+        target = a11y::findByInitial(count, reverse && current < 0 ? 0 : current, reverse ? -1 : 1, initial, nameOf);
+    }
+    else
+        return false;
+    if (target >= 0)
+        focusListRow(*this, target);
+    return true;
+}
+
+template <typename Base>
 bool SerumFinderAudioProcessorEditor::KeyboardListBox<Base>::keyPressed(const juce::KeyPress& key)
 {
-    if (this->hasKeyboardFocus(false) && (a11y::is(key, juce::KeyPress::upKey) || a11y::is(key, juce::KeyPress::downKey)))
-    {
-        if (auto* model = this->getListBoxModel(); model != nullptr && model->getNumRows() > 0)
-        {
-            const int last = model->getNumRows() - 1;
-            const int selected = this->getSelectedRow();
-            const bool up = key.isKeyCode(juce::KeyPress::upKey);
-            focusListRow(*this, selected < 0 ? (up ? last : 0) : juce::jlimit(0, last, selected + (up ? -1 : 1)));
-            return true;
-        }
-    }
-    return Base::keyPressed(key);
+    if (a11y::isSystemOrScreenReaderKey(key.getModifiers(), key.getKeyCode()))
+        return false;
+    return navigate(key, this->getSelectedRow()) || Base::keyPressed(key);
 }
 
 // Drop-down list of the last searches, right-aligned under the History button and opening to the
@@ -149,14 +175,36 @@ public:
         : ModalOverlay("Search history"), owner(ownerRef)
     {
         list.setTitle("Previous searches");
+        list.nameOf = [this](int i) { return entries.getReference(i).title; };
         list.setModel(this);
         list.setRowHeight(kRowHeight);
         addAndMakeVisible(list);
         clearBtn.getProperties().set(sf::kRole, sf::kGhost);
         clearBtn.onClick = [this] {
-            sf::history::clear();
-            refresh();
-            owner.announcer.say("Search history cleared.");
+            auto* dialog = new juce::AlertWindow("Clear search history?",
+                "All history entries and saved history recordings will be deleted. Y to delete, N to cancel.",
+                juce::MessageBoxIconType::WarningIcon);
+            owner.activeAlert = dialog;
+            dialog->setDescription({});
+            dialog->addButton("Cancel", 0, juce::KeyPress('N'), juce::KeyPress(juce::KeyPress::escapeKey));
+            dialog->addButton("Delete", 1, juce::KeyPress('Y'));
+            auto* cancel = dialog->getButton("Cancel");
+            cancel->setExplicitFocusOrder(1);
+            juce::Component::SafePointer<HistoryPanel> safe(this);
+            dialog->enterModalState(true, juce::ModalCallbackFunction::create([safe](int result) {
+                if (safe == nullptr)
+                    return;
+                if (result == 1)
+                {
+                    sf::history::clear();
+                    safe->refresh();
+                    safe->list.grabKeyboardFocus();
+                    safe->owner.announcer.say("Search history cleared.");
+                }
+                else
+                    safe->clearBtn.grabKeyboardFocus();
+            }), true);
+            cancel->grabKeyboardFocus();
         };
         addAndMakeVisible(clearBtn);
         list.setExplicitFocusOrder(1);
@@ -270,6 +318,10 @@ private:
         }
         bool keyPressed(const juce::KeyPress& key) override
         {
+            if (a11y::isSystemOrScreenReaderKey(key.getModifiers(), key.getKeyCode()))
+                return false;
+            if (panel.list.navigate(key, row))
+                return true;
             if (a11y::is(key, juce::KeyPress::tabKey, false, false, true) && row > 0)
             {
                 focusListRow(panel.list, row - 1);
@@ -279,8 +331,6 @@ private:
                 return false;
             if (key.isKeyCode(juce::KeyPress::tabKey) && row + 1 < panel.getNumRows())
                 focusListRow(panel.list, row + 1);
-            else if (key.isKeyCode(juce::KeyPress::upKey) || key.isKeyCode(juce::KeyPress::downKey))
-                focusListRow(panel.list, row + (key.isKeyCode(juce::KeyPress::upKey) ? -1 : 1));
             else if (key.isKeyCode(juce::KeyPress::returnKey) || key.isKeyCode(juce::KeyPress::spaceKey))
                 panel.rowClicked(row, false);
             else if (key.isKeyCode(juce::KeyPress::deleteKey) || key.isKeyCode(juce::KeyPress::backspaceKey))
@@ -501,7 +551,9 @@ public:
         setWantsKeyboardFocus(true);
         setMouseClickGrabsKeyboardFocus(false);
         setFocusContainerType(FocusContainerType::focusContainer);
-        setDescription("Use Up or Down to move, Enter or Space to preview, and Shift F10 for preset actions.");
+        setDescription(owner.audioProcessor.wrapperType == juce::AudioProcessor::wrapperType_Standalone
+            ? "Use Up or Down to move, Enter or Space to preview, and Shift F10 for preset actions."
+            : "Use Up or Down to move, Enter to preview, and Shift F10 for preset actions.");
 
         playHighBtn.setRegisterArrow(+1);
         playLowBtn.setRegisterArrow(-1);
@@ -518,11 +570,13 @@ public:
         currentMatch = match;
         isSelected = selected;
         setTitle(matchTitle(match, row));
-        playHighBtn.setPreviewName("high preview of " + match.presetName);
-        playLowBtn.setPreviewName("low preview of " + match.presetName);
         folderBtn.setTitle("Reveal " + match.presetName + " in its folder");
         const bool hasHigh = match.previewMidPath.isNotEmpty();
         const bool hasLow = match.previewLowPath.isNotEmpty() && juce::File(match.previewLowPath).existsAsFile();
+        playHighBtn.setPreviewName("high preview of " + match.presetName
+                                   + (hasHigh && hasLow && !match.recommendedLow ? ", recommended" : ""));
+        playLowBtn.setPreviewName("low preview of " + match.presetName
+                                  + (hasHigh && hasLow && match.recommendedLow ? ", recommended" : ""));
         if ((!hasHigh && playHighBtn.hasKeyboardFocus(true)) || (!hasLow && playLowBtn.hasKeyboardFocus(true)))
             grabKeyboardFocus();
         playHighBtn.setEnabled(hasHigh);
@@ -623,6 +677,11 @@ public:
 
     bool keyPressed(const juce::KeyPress& key) override
     {
+        if (a11y::isSystemOrScreenReaderKey(key.getModifiers(), key.getKeyCode()))
+            return false;
+        if (a11y::is(key, juce::KeyPress::spaceKey)
+            && owner.audioProcessor.wrapperType != juce::AudioProcessor::wrapperType_Standalone)
+            return false;
         if (a11y::is(key, juce::KeyPress::tabKey) && folderBtn.hasKeyboardFocus(false) && rowIndex + 1 < owner.getNumRows())
             focusListRow(owner.resultsListBox, rowIndex + 1);
         else if (a11y::is(key, juce::KeyPress::tabKey, false, false, true) && hasKeyboardFocus(false) && rowIndex > 0)
@@ -634,8 +693,8 @@ public:
             showContextMenu();
         else if (a11y::is(key, 'c', true))
             copyPresetPath(owner, currentMatch.presetPath);
-        else if (a11y::is(key, juce::KeyPress::upKey) || a11y::is(key, juce::KeyPress::downKey))
-            focusListRow(owner.resultsListBox, rowIndex + (key.isKeyCode(juce::KeyPress::upKey) ? -1 : 1));
+        else if (owner.resultsListBox.navigate(key, rowIndex))
+            return true;
         else if (hasKeyboardFocus(false) && hasPreview()
                  && (a11y::is(key, juce::KeyPress::returnKey) || a11y::is(key, juce::KeyPress::spaceKey)))
             owner.playMatchAtRow(rowIndex);
@@ -698,9 +757,23 @@ private:
         return playHighBtn.isEnabled() || playLowBtn.isEnabled() || currentMatch.previewWavPath.isNotEmpty();
     }
 
-    void showContextMenu()
+    void showContextMenu(bool canDefer = true)
     {
         const auto path = currentMatch.presetPath;
+        auto* peer = owner.getPeer();
+        if (!isShowing() || peer == nullptr || isCurrentlyBlockedByAnotherModalComponent())
+            return;
+        if (peer->isFocused() && !hasKeyboardFocus(true))
+            grabKeyboardFocus();
+        if (!peer->isFocused() || !hasKeyboardFocus(true))
+        {
+            if (canDefer)
+                juce::MessageManager::callAsync([safe = juce::Component::SafePointer<ResultRowComponent>(this), path] {
+                    if (safe != nullptr && safe->currentMatch.presetPath == path)
+                        safe->showContextMenu(false);
+                });
+            return;
+        }
         const juce::File file(path);
         const bool exists = file.existsAsFile();
         juce::PopupMenu menu;
@@ -713,7 +786,10 @@ private:
             if (safeOwner == nullptr)
                 return;
             if (result == 1)
-                copyPresetPath(*safeOwner, path);
+            {
+                juce::SystemClipboard::copyTextToClipboard(path);
+                safeOwner->announcer.say("Preset path copied.");
+            }
             else if (result == 2)
                 file.revealToUser();
             else if (result == 3)
@@ -776,8 +852,10 @@ public:
 
     bool keyPressed(const juce::KeyPress& key) override
     {
-        if (a11y::is(key, juce::KeyPress::upKey) || a11y::is(key, juce::KeyPress::downKey))
-            focusListRow(owner.librariesListBox, rowIndex + (key.isKeyCode(juce::KeyPress::upKey) ? -1 : 1));
+        if (a11y::isSystemOrScreenReaderKey(key.getModifiers(), key.getKeyCode()))
+            return false;
+        if (owner.librariesListBox.navigate(key, rowIndex))
+            return true;
         else if (a11y::is(key, juce::KeyPress::tabKey) && removeBtn.hasKeyboardFocus(false) && rowIndex + 1 < owner.libraries.size())
             focusListRow(owner.librariesListBox, rowIndex + 1);
         else if (a11y::is(key, juce::KeyPress::tabKey, false, false, true) && hasKeyboardFocus(false) && rowIndex > 0)
@@ -2083,6 +2161,7 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     queryInfoLabel.setColour(juce::Label::textColourId, colourForTone(uiState->queryInfoTone));
     addAndMakeVisible(queryInfoLabel);
 
+    resultsListBox.nameOf = [this](int i) { return uiState->matches.getReference(i).presetName; };
     resultsListBox.setModel(this);
     resultsListBox.setRowHeight(48);
     addAndMakeVisible(resultsListBox);
@@ -2151,6 +2230,7 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     addChildComponent(speedCaptionLbl);
 
     librariesModel = std::make_unique<LibrariesListModel>(*this);
+    librariesListBox.nameOf = [this](int i) { return libraries.getReference(i).name; };
     librariesListBox.setModel(librariesModel.get());
     librariesListBox.setRowHeight(32);
     addChildComponent(librariesListBox);
@@ -2269,7 +2349,21 @@ void SerumFinderAudioProcessorEditor::configureKeyboardFocus()
 
 bool SerumFinderAudioProcessorEditor::keyPressed(const juce::KeyPress& key)
 {
+    const auto mods = key.getModifiers();
+    if (a11y::isSystemOrScreenReaderKey(mods, key.getKeyCode()))
+        return false;
     auto* focused = getCurrentlyFocusedComponent();
+    const bool ctrlTab = key.isKeyCode(juce::KeyPress::tabKey) && mods.isCtrlDown() && !mods.isAltDown();
+    const bool tabArrow = (focused == &searchTabBtn || focused == &settingsTabBtn)
+        && (a11y::is(key, juce::KeyPress::leftKey) || a11y::is(key, juce::KeyPress::rightKey));
+    if (ctrlTab || tabArrow)
+    {
+        const bool search = ctrlTab ? uiState->activeTab != 0 : focused == &settingsTabBtn;
+        auto& target = search ? searchTabBtn : settingsTabBtn;
+        target.grabKeyboardFocus();
+        switchTab(search ? ActiveTab::Search : ActiveTab::Settings);
+        return true;
+    }
     if (focused == &statusLabel && backendFailed
         && (a11y::is(key, juce::KeyPress::returnKey) || a11y::is(key, juce::KeyPress::spaceKey)))
     {
@@ -2302,12 +2396,9 @@ bool SerumFinderAudioProcessorEditor::keyPressed(const juce::KeyPress& key)
         return false;
     }
 
-    if (!a11y::isPlain(key))
-        return false;
-
     const auto code = key.getKeyCode();
     // JUCE 8.0.6 handles slider arrows but not Home and End.
-    if ((focused == &volumeSlider || focused == &topKSlider)
+    if (a11y::isPlain(key) && (focused == &volumeSlider || focused == &topKSlider)
         && (code == juce::KeyPress::homeKey || code == juce::KeyPress::endKey))
     {
         auto& slider = focused == &volumeSlider ? volumeSlider : topKSlider;
@@ -2316,9 +2407,15 @@ bool SerumFinderAudioProcessorEditor::keyPressed(const juce::KeyPress& key)
         return true;
     }
 
-    return dynamic_cast<juce::Button*>(focused) != nullptr && isParentOf(focused)
+    if (a11y::isPlain(key) && dynamic_cast<juce::Button*>(focused) != nullptr && isParentOf(focused)
         && (code == juce::KeyPress::leftKey || code == juce::KeyPress::rightKey
-            || code == juce::KeyPress::upKey || code == juce::KeyPress::downKey);
+            || code == juce::KeyPress::upKey || code == juce::KeyPress::downKey))
+        return true;
+
+    if (a11y::is(key, juce::KeyPress::tabKey, false, false, mods.isShiftDown())
+        || (a11y::is(key, juce::KeyPress::spaceKey) && dynamic_cast<juce::TextEditor*>(focused) == nullptr))
+        return false;
+    return audioProcessor.wrapperType != juce::AudioProcessor::wrapperType_Standalone;
 }
 
 bool SerumFinderAudioProcessorEditor::IndexLog::keyPressed(const juce::KeyPress& key)
@@ -2341,6 +2438,19 @@ SerumFinderAudioProcessorEditor::~SerumFinderAudioProcessorEditor()
 {
     alive->store(false, std::memory_order_release);
     stopTimer();
+    audioProcessor.stopPreview();
+    uiState->currentlyPlayingPath.clear();
+    if (activeAlert != nullptr)
+    {
+        if (auto* box = activeAlert->getComboBoxComponent("synthType"))
+        {
+            box->hidePopup();
+            box->removeKeyListener(&folderKeys);
+            box->setLookAndFeel(nullptr);
+        }
+        activeAlert->exitModalState(0);
+        activeAlert->setVisible(false);
+    }
     playbackFollower.reset();
     historyPanel.reset();
     speedInfoOverlay.reset();
@@ -2929,6 +3039,8 @@ void SerumFinderAudioProcessorEditor::switchTab(ActiveTab tab)
     settingsTabBtn.setToggleState(!isSearch, juce::dontSendNotification);
     resized();
     repaint();
+    if (auto* handler = getAccessibilityHandler())
+        handler->notifyAccessibilityEvent(juce::AccessibilityEvent::structureChanged);
 }
 
 bool SerumFinderAudioProcessorEditor::isInterestedInFileDrag(const juce::StringArray& files)
@@ -3169,7 +3281,21 @@ void SerumFinderAudioProcessorEditor::timerCallback()
                     target->grabKeyboardFocus();
         });
     }
-    peerWasFocused = peerFocused;
+    const bool editorFocused = hasKeyboardFocus(true);
+    // JUCE menus and native choosers temporarily take focus in a separate peer.
+    if (!isCurrentlyBlockedByAnotherModalComponent() && !synthFilterBox.isPopupActive() && activeAlert == nullptr)
+    {
+        const bool overlayOpen = historyPanel != nullptr || speedInfoOverlay != nullptr
+                              || aboutOverlay != nullptr || fullVersionOverlay != nullptr;
+        if ((peerWasFocused && !peerFocused) || (editorWasFocused && !editorFocused && !overlayOpen))
+        {
+            audioProcessor.stopPreview();
+            uiState->currentlyPlayingPath.clear();
+            updatePlaybackIcons();
+        }
+        editorWasFocused = editorFocused;
+        peerWasFocused = peerFocused;
+    }
 
     tickCounter++;
     if (tickCounter % 30 == 0)
@@ -3362,7 +3488,7 @@ juce::Colour SerumFinderAudioProcessorEditor::colourForTone(SerumFinderAudioProc
     }
 }
 
-void SerumFinderAudioProcessorEditor::setQueryInfo(const juce::String& text, SerumFinderAudioProcessor::UiState::InfoTone tone)
+void SerumFinderAudioProcessorEditor::setQueryInfo(const juce::String& text, SerumFinderAudioProcessor::UiState::InfoTone tone, bool speak)
 {
     using Tone = SerumFinderAudioProcessor::UiState::InfoTone;
     const bool announce = text.isNotEmpty() && (tone == Tone::Warning || tone == Tone::Danger)
@@ -3371,7 +3497,7 @@ void SerumFinderAudioProcessorEditor::setQueryInfo(const juce::String& text, Ser
     uiState->queryInfoTone = tone;
     queryInfoLabel.setColour(juce::Label::textColourId, colourForTone(tone));
     queryInfoLabel.setText(text, juce::dontSendNotification);
-    if (announce)
+    if (speak && announce)
         announcer.say(text);
 }
 
@@ -3424,13 +3550,19 @@ void SerumFinderAudioProcessorEditor::syncSearchControlsFromState()
     repaint();
 }
 
+void SerumFinderAudioProcessorEditor::invalidateSearch()
+{
+    ++uiState->searchGeneration;
+    uiState->isSearching = false;
+    selectionSearchDueMs = 0;
+    searchAnnouncer.clear();
+}
+
 void SerumFinderAudioProcessorEditor::clearLoadedSample()
 {
     audioProcessor.stopPreview(true);
     uiState->currentlyPlayingPath.clear();
-    uiState->searchGeneration++;
-    uiState->isSearching = false;
-    selectionSearchDueMs = 0;
+    invalidateSearch();
     uiState->loadedSampleFile = juce::File();
     uiState->queryKind.clear();
     uiState->queryTitle.clear();
@@ -3545,7 +3677,10 @@ void SerumFinderAudioProcessorEditor::loadSampleFile(const juce::File& file, boo
         finishSystemRecording(false);  // a dropped / browsed file replaces the recording in progress
     if (SerumFinderAudioProcessor::isCapturePlugin && liveRecording)
         finishCaptureRecording(false);
-    selectionSearchDueMs = 0;
+    invalidateSearch();
+    if (resultsListBox.hasKeyboardFocus(true) && browseAudioBtn.isShowing())
+        browseAudioBtn.grabKeyboardFocus();
+    uiState->matches.clear();
     audioProcessor.stopPreview(true);
     uiState->currentlyPlayingPath.clear();
     analyzeLoadedSampleFile(file, true);
@@ -3592,7 +3727,7 @@ void SerumFinderAudioProcessorEditor::loadSampleFile(const juce::File& file, boo
 
 void SerumFinderAudioProcessorEditor::runSearchForFile(const juce::File& file)
 {
-    if (uiState->isSearching || !file.existsAsFile())
+    if (!file.existsAsFile() || (uiState->isSearching && uiState->loadedSampleFile == file))
         return;
     selectionSearchDueMs = 0;  // this search already uses the current fragment
 
@@ -3624,6 +3759,7 @@ void SerumFinderAudioProcessorEditor::runSearchForFile(const juce::File& file)
     uiState->excludeArps = excludeArps;
     uiState->excludeDrums = excludeDrums;
     uiState->topK = topK;
+    searchAnnouncer.clear();
     uiState->isSearching = true;
     const juce::uint64 gen = ++uiState->searchGeneration;
     const juce::String shownName = uiState->queryTitle.isNotEmpty() ? uiState->queryTitle : file.getFileName();
@@ -3655,10 +3791,9 @@ void SerumFinderAudioProcessorEditor::runSearchForFile(const juce::File& file)
             hq.topName = results.getReference(0).presetName;
             hq.topSynth = results.getReference(0).synth;
             hq.topScore = results.getReference(0).scorePct;
-            sf::history::record(hq);  // copies the query audio: off the message thread
         }
 
-        juce::MessageManager::callAsync([safeThis, state, ok, results, indexedTotal, err, file, rangeLabel, gen, shownName] {
+        juce::MessageManager::callAsync([safeThis, state, ok, results, indexedTotal, err, hq, rangeLabel, gen, shownName] {
             if (state->searchGeneration != gen)
                 return;
             state->isSearching = false;
@@ -3673,7 +3808,17 @@ void SerumFinderAudioProcessorEditor::runSearchForFile(const juce::File& file)
                 state->matches = results;
                 state->queryInfoTone = Tone::Muted;
                 if (!results.isEmpty())
+                {
                     sf::FullVersionSchedule::shared().searchSucceeded();
+                    // Only persist accepted results; copying audio must stay off the UI thread.
+                    juce::Thread::launch([hq, safeThis] {
+                        sf::history::record(hq);
+                        juce::MessageManager::callAsync([safeThis] {
+                            if (safeThis != nullptr && safeThis->historyPanel != nullptr)
+                                safeThis->historyPanel->refresh();
+                        });
+                    });
+                }
                 if (results.isEmpty() && indexedTotal > 0)
                     state->queryInfoText = "No matches: the filters hide all " + juce::String(indexedTotal) + " indexed presets.";
                 else if (results.isEmpty())
@@ -3689,17 +3834,13 @@ void SerumFinderAudioProcessorEditor::runSearchForFile(const juce::File& file)
                 if (ok && results.isEmpty() && safeThis->resultsListBox.hasKeyboardFocus(true) && safeThis->historyBtn.isShowing())
                     safeThis->historyBtn.grabKeyboardFocus();
                 safeThis->syncSearchControlsFromState();
-                if (safeThis->historyPanel != nullptr)
-                    safeThis->historyPanel->refresh();
                 if (safeThis->isShowing())
                 {
-                    if (!ok)
-                        safeThis->announcer.say(state->queryInfoText);
-                    else if (results.isEmpty())
-                        safeThis->announcer.say("No presets found");
+                    if (!ok || results.isEmpty())
+                        safeThis->searchAnnouncer.say(state->queryInfoText);
                     else
-                        safeThis->announcer.say("Found " + juce::String(results.size())
-                                                + (results.size() == 1 ? " preset" : " presets"));
+                        safeThis->searchAnnouncer.say("Found " + juce::String(results.size())
+                                                      + (results.size() == 1 ? " preset" : " presets"));
                 }
             }
         });
@@ -3719,17 +3860,22 @@ void SerumFinderAudioProcessorEditor::loadPresetFile(const juce::File& presetFil
 
     const bool isS2 = presetFile.getFileExtension().equalsIgnoreCase(".SerumPreset");
     const auto name = presetFile.getFileNameWithoutExtension();
+    invalidateSearch();
+    const auto gen = uiState->searchGeneration;
     uiState->isRenderingPreset = true;
+    syncSearchControlsFromState();
     setQueryInfo("Rendering " + name + " in " + (isS2 ? "Serum 2" : "Serum 1") + "...", Tone::Muted);
 
     juce::Component::SafePointer<SerumFinderAudioProcessorEditor> safeThis(this);
-    juce::Thread::launch([safeThis, state = uiState, client = backend, presetFile, name] {
+    juce::Thread::launch([safeThis, state = uiState, client = backend, presetFile, name, gen] {
         client->ensureBackendStarted();
         juce::File wav;
         juce::String err;
         const bool ok = client->renderPreset(presetFile, wav, err);
-        juce::MessageManager::callAsync([safeThis, state, ok, wav, err, presetFile, name] {
+        juce::MessageManager::callAsync([safeThis, state, ok, wav, err, presetFile, name, gen] {
             state->isRenderingPreset = false;
+            if (state->searchGeneration != gen)
+                return;
             if (!ok)
             {
                 state->queryInfoText = "Could not render " + name + ": " + err;
@@ -3738,7 +3884,7 @@ void SerumFinderAudioProcessorEditor::loadPresetFile(const juce::File& presetFil
                 {
                     safeThis->syncSearchControlsFromState();
                     if (safeThis->isShowing())
-                        safeThis->announcer.say(state->queryInfoText);
+                        safeThis->searchAnnouncer.say(state->queryInfoText);
                 }
                 return;
             }
@@ -3868,9 +4014,24 @@ void SerumFinderAudioProcessorEditor::EditorLookAndFeel::preparePopupMenuWindow(
     window.setTitle(popupTitle.isNotEmpty() ? popupTitle : juce::String("Serum Finder options"));
 }
 
-void SerumFinderAudioProcessorEditor::SynthFilterBox::showPopup()
+static bool selectComboEndpoint(juce::ComboBox& box, const juce::KeyPress& key)
 {
-    juce::ComboBox::showPopup();
+    if (!a11y::is(key, juce::KeyPress::homeKey) && !a11y::is(key, juce::KeyPress::endKey))
+        return false;
+    box.setSelectedItemIndex(key.isKeyCode(juce::KeyPress::homeKey) ? 0 : box.getNumItems() - 1,
+                             juce::sendNotificationSync);
+    return true;
+}
+
+bool SerumFinderAudioProcessorEditor::SynthFilterBox::keyPressed(const juce::KeyPress& key)
+{
+    return selectComboEndpoint(*this, key) || juce::ComboBox::keyPressed(key);
+}
+
+bool SerumFinderAudioProcessorEditor::FolderKeys::keyPressed(const juce::KeyPress& key, juce::Component* source)
+{
+    auto* box = dynamic_cast<juce::ComboBox*>(source);
+    return box != nullptr && selectComboEndpoint(*box, key);
 }
 
 void SerumFinderAudioProcessorEditor::showRecordSourceMenu()
@@ -4083,7 +4244,9 @@ void SerumFinderAudioProcessorEditor::toggleRecordingPause()
 void SerumFinderAudioProcessorEditor::beginLiveRecordingView(const juce::String& sourceName, double peaksPerSecond,
                                                              double maxSeconds)
 {
+    invalidateSearch();
     liveRecording = true;
+    syncSearchControlsFromState();
     recordingDeviceName = sourceName;
     livePeaks.clear();
     livePeaks.reserve(static_cast<size_t>(peaksPerSecond * maxSeconds) + 16);
@@ -4199,7 +4362,7 @@ void SerumFinderAudioProcessorEditor::updateRecordingUi()
     if (isRecordingPaused())
     {
         setQueryInfo("Paused at " + formatClock(secs) + ". Resume to continue the same take, or Stop to search.",
-                     Tone::Warning);
+                     Tone::Warning, false);
         return;
     }
     const juce::String level = peak < 0.001f
@@ -4207,7 +4370,7 @@ void SerumFinderAudioProcessorEditor::updateRecordingUi()
                                    : ("level " + juce::String(juce::Decibels::gainToDecibels(peak), 0) + " dB");
     setQueryInfo("REC " + formatClock(secs) + " / " + formatClock(liveMaxSec) + " from " + recordingDeviceName
                      + " (" + level + "). Play your sound, then press Stop.",
-                 peak < 0.001f ? Tone::Warning : Tone::Danger);
+                 peak < 0.001f ? Tone::Warning : Tone::Danger, false);
 }
 
 void SerumFinderAudioProcessorEditor::finishSystemRecording(bool keepAudio)
@@ -4249,8 +4412,13 @@ void SerumFinderAudioProcessorEditor::finishSystemRecording(bool keepAudio)
         "The recording is silent: nothing played through " + recordingDeviceName
             + ". Pick the device you hear the sound on with the arrow next to Record (apps using ASIO or exclusive "
               "mode bypass Windows and cannot be recorded).");
-    if (loaded && asyncError.isNotEmpty() && !uiState->isSearching)
-        setQueryInfo(asyncError, Tone::Warning);
+    if (loaded && asyncError.isNotEmpty())
+    {
+        if (uiState->isSearching)
+            announcer.say(asyncError);
+        else
+            setQueryInfo(asyncError, Tone::Warning);
+    }
 }
 
 void SerumFinderAudioProcessorEditor::startCaptureRecording()
@@ -4630,6 +4798,8 @@ void SerumFinderAudioProcessorEditor::createNewFolderInteractive()
                                      "Create New Preset Folder",
                                      "Folder will be created inside:\n" + parentDir.getFullPathName(),
                                      juce::MessageBoxIconType::QuestionIcon);
+                                 safeThis->activeAlert = aw;
+                                 aw->setDescription({});
                                  aw->addTextEditor("folderName", "Custom Serum Presets", "New folder name:");
                                  auto* nameEdit = aw->getTextEditor("folderName");
                                  nameEdit->setTitle("New folder name");
@@ -4639,15 +4809,26 @@ void SerumFinderAudioProcessorEditor::createNewFolderInteractive()
                                  synthBox->setTitle("Synth");
                                  synthBox->setExplicitFocusOrder(2);
                                  synthBox->setLookAndFeel(&safeThis->lookAndFeel);
+                                 synthBox->addKeyListener(&safeThis->folderKeys);
                                  aw->addButton("Create", 1, juce::KeyPress(juce::KeyPress::returnKey));
                                  aw->getButton("Create")->setExplicitFocusOrder(3);
                                  aw->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
                                  aw->getButton("Cancel")->setExplicitFocusOrder(4);
 
                                  juce::Component::SafePointer<juce::AlertWindow> safeAw(aw);
+                                 nameEdit->setEscapeAndReturnKeysConsumed(true);
+                                 nameEdit->onReturnKey = [safeAw] { if (safeAw != nullptr) safeAw->triggerButtonClick("Create"); };
+                                 nameEdit->onEscapeKey = [safeAw] { if (safeAw != nullptr) safeAw->triggerButtonClick("Cancel"); };
                                  aw->enterModalState(
                                      true,
                                      juce::ModalCallbackFunction::create([safeThis, safeAw, opener, parentDir](int result) {
+                                         if (safeAw != nullptr)
+                                         {
+                                             auto* box = safeAw->getComboBoxComponent("synthType");
+                                             if (safeThis != nullptr)
+                                                 box->removeKeyListener(&safeThis->folderKeys);
+                                             box->setLookAndFeel(nullptr);
+                                         }
                                          a11y::restoreFocusAfterDismissal(opener);
                                          if (result != 1 || safeThis == nullptr || safeAw == nullptr)
                                              return;
@@ -4657,6 +4838,7 @@ void SerumFinderAudioProcessorEditor::createNewFolderInteractive()
                                          auto newDir = parentDir.getChildFile(name);
                                          if (!newDir.createDirectory())
                                          {
+                                             safeThis->announcer.say("Failed to create folder: " + newDir.getFullPathName());
                                              safeThis->indexStatsLabel.setText("Failed to create folder: " + newDir.getFullPathName(),
                                                                                juce::dontSendNotification);
                                              return;
@@ -4775,13 +4957,11 @@ void SerumFinderAudioProcessorEditor::autoDetectPathsAsync()
         if (!aliveFlag->load(std::memory_order_acquire))
             return;
         juce::var detected;
-        if (!client->detectPaths(detected))
-            return;
-
-        juce::MessageManager::callAsync([safeThis, detected] {
+        const bool ok = client->detectPaths(detected);
+        juce::MessageManager::callAsync([safeThis, detected, ok] {
             if (safeThis == nullptr)
                 return;
-            if (auto* obj = detected.getDynamicObject())
+            if (auto* obj = detected.getDynamicObject(); ok && obj != nullptr)
             {
                 auto s1p = obj->getProperty("serum1_plugin_path").toString();
                 auto s2p = obj->getProperty("serum2_plugin_path").toString();
@@ -4802,7 +4982,10 @@ void SerumFinderAudioProcessorEditor::autoDetectPathsAsync()
                     }
                 }
                 safeThis->indexStatsLabel.setText("Auto-detected paths. Click Save Paths.", juce::dontSendNotification);
+                safeThis->announcer.say(safeThis->indexStatsLabel.getText());
             }
+            else
+                safeThis->announcer.say("Auto-detect failed. Could not read paths from the backend.");
         });
     });
 }
@@ -4811,6 +4994,7 @@ void SerumFinderAudioProcessorEditor::saveConfigAsync()
 {
     if (! configLoaded)
     {
+        announcer.say("Cannot save paths yet. Settings are still loading. Try again in a moment.");
         // The lists here are still defaults: saving them would overwrite the user's folders
         indexStatsLabel.setText("Still reading the settings from the backend. Try again in a moment.",
                                 juce::dontSendNotification);
@@ -4865,6 +5049,7 @@ void SerumFinderAudioProcessorEditor::startIndexingAsync()
 
     if (! configLoaded)
     {
+        announcer.say("Cannot start indexing yet. Settings are still loading. Try again in a moment.");
         // The lists here are still defaults: saving them would overwrite the user's folders
         indexStatsLabel.setText("Still reading the settings from the backend. Try again in a moment.",
                                 juce::dontSendNotification);
@@ -4989,6 +5174,8 @@ void SerumFinderAudioProcessorEditor::sendIndexSpeed()
             {
                 safeThis->indexSpeed = safeThis->confirmedSpeed;
                 safeThis->speedError = err;
+                safeThis->announcer.say((err.isNotEmpty() ? err : juce::String("Speed change rejected"))
+                                        + ". Restored indexing speed: " + speedLabel(safeThis->indexSpeed));
             }
             safeThis->updateSpeedUi();
             if (ok && safeThis->isIndexing)

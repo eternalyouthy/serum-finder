@@ -39,7 +39,14 @@ public:
                           .addAction (juce::AccessibilityActionType::toggle, [&b]
                           {
                               if (b.isEnabled()) // same check as JUCE's own handler
+                              {
+                                  juce::Component::SafePointer<AccessibleToggle> safe (&b);
+                                  const bool previous = b.accessibilityToggle;
+                                  b.accessibilityToggle = true;
                                   b.setToggleState (! b.getToggleState(), juce::sendNotification);
+                                  if (safe != nullptr)
+                                      safe->accessibilityToggle = previous;
+                              }
                           })),
                   button (b)
             {
@@ -74,6 +81,15 @@ protected:
     void clicked() override
     {
         // JUCE flips the toggle before clicked(), but sends the state callback afterwards.
+        // UIA already raises the toggle property event for its own action.
+        if (accessibilityToggle)
+        {
+            juce::Component::SafePointer<AccessibleToggle> safeThis (this);
+            ButtonType::clicked();
+            if (safeThis != nullptr)
+                safeThis->lastToggleState = safeThis->getToggleState();
+            return;
+        }
         const bool before = lastToggleState;
         juce::Component::SafePointer<AccessibleToggle> safeThis (this);
         ButtonType::clicked();
@@ -95,6 +111,7 @@ protected:
     }
 
 private:
+    bool accessibilityToggle = false;
     bool lastToggleState = false;
 };
 

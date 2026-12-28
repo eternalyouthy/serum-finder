@@ -5,6 +5,32 @@
 
 namespace a11y
 {
+inline bool isSystemOrScreenReaderKey(juce::ModifierKeys mods, int code = 0)
+{
+    const auto matches = [code](int k) { return code != 0 ? code == k : juce::KeyPress::isKeyCurrentlyDown(k); };
+    if (mods.isAltDown() && (matches(juce::KeyPress::F4Key) || matches(juce::KeyPress::tabKey)))
+        return true;
+   #if JUCE_MAC
+    if (mods.isCommandDown() && (matches('Q') || matches('q')))
+        return true;
+   #endif
+    // JUCE has no CapsLock modifier. Test the physical key, not the lock state.
+   #if JUCE_WINDOWS
+    constexpr int caps = 0x10014; // extended VK_CAPITAL
+    if (code == 0x14 || code == caps || juce::KeyPress::isKeyCurrentlyDown(caps))
+        return true;
+   #elif JUCE_LINUX
+    if (code == 0xffe5 || juce::KeyPress::isKeyCurrentlyDown(0xffe5)) // XK_Caps_Lock
+        return true;
+   #endif
+    const int insert = juce::KeyPress::insertKey;
+    if (insert > 0 && (code == insert || juce::KeyPress::isKeyCurrentlyDown(insert)))
+        return true;
+    // Modifier-only events arrive without a key code in keyStateChanged.
+    return mods.isCtrlDown() && !mods.isAltDown() && !mods.isShiftDown()
+        && (code == 0 || code == 0x11 || code == 0x10011);
+}
+
 class ModalOverlay : public juce::Component, private juce::FocusChangeListener
 {
 public:
@@ -47,7 +73,7 @@ public:
 
     bool keyPressed(const juce::KeyPress& key) override
     {
-        if (isSystemShortcut(key.getModifiers(), [&key](int code) { return key.getKeyCode() == code; }))
+        if (isSystemOrScreenReaderKey(key.getModifiers(), key.getKeyCode()))
             return false;
 
         if (is(key, juce::KeyPress::escapeKey))
@@ -66,8 +92,7 @@ public:
     bool keyStateChanged(bool isKeyDown) override
     {
         // Unlike keyPressed, this callback only exposes the currently held keys.
-        const bool systemShortcut = isSystemShortcut(juce::ModifierKeys::getCurrentModifiers(),
-                                                     juce::KeyPress::isKeyCurrentlyDown);
+        const bool systemShortcut = isSystemOrScreenReaderKey(juce::ModifierKeys::getCurrentModifiers());
         const bool passThrough = systemShortcut || (!isKeyDown && systemShortcutHeld);
         systemShortcutHeld = systemShortcut;
         return !passThrough;
@@ -79,18 +104,6 @@ public:
     }
 
 private:
-    template <typename KeyMatches>
-    static bool isSystemShortcut(juce::ModifierKeys mods, KeyMatches matches)
-    {
-        if (mods.isAltDown() && (matches(juce::KeyPress::F4Key) || matches(juce::KeyPress::tabKey)))
-            return true;
-       #if JUCE_MAC
-        if (mods.isCommandDown() && (matches('Q') || matches('q')))
-            return true;
-       #endif
-        return false;
-    }
-
     void globalFocusChanged(juce::Component* focused) override
     {
         auto* editor = getParentComponent();

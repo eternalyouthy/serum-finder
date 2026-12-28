@@ -366,7 +366,8 @@ private:
     void applyThemeColours(const sf::Palette& oldPal);
     static void repaintAll(juce::Component& c);
     static juce::Colour colourForTone(SerumFinderAudioProcessor::UiState::InfoTone tone);
-    void setQueryInfo(const juce::String& text, SerumFinderAudioProcessor::UiState::InfoTone tone);
+    void setQueryInfo(const juce::String& text, SerumFinderAudioProcessor::UiState::InfoTone tone, bool speak = true);
+    void invalidateSearch();
     void setStatusInfo(const juce::String& text, SerumFinderAudioProcessor::UiState::InfoTone tone);
     void analyzeLoadedSampleFile(const juce::File& file, bool resetSelection = true);
     void syncSearchControlsFromState();
@@ -473,12 +474,12 @@ private:
     };
 
     EditorLookAndFeel lookAndFeel;  // declared before every child component, destroyed after them
-    a11y::Announcer announcer { *this };
+    a11y::Announcer announcer { *this }, searchAnnouncer { *this };
     sf::ThemeToggle themeToggle;
     sf::InfoButton infoButton;  // opens the About panel, like the logo
     juce::TooltipWindow tooltipWindow { this, 500 };
 
-    bool peerWasFocused { false };
+    bool peerWasFocused { false }, editorWasFocused { false };
     bool isDragOver { false };
     bool isIndexing { false };
     bool indexRunAnnounced { false };
@@ -546,7 +547,7 @@ private:
     class SynthFilterBox : public juce::ComboBox
     {
     public:
-        void showPopup() override;
+        bool keyPressed(const juce::KeyPress&) override;
     } synthFilterBox;
     a11y::AccessibleToggleButton excludeDrumsToggle { "Hide Drums" };
     a11y::AccessibleToggleButton excludeArpsToggle { "Hide Arps" };
@@ -559,6 +560,9 @@ private:
     template <typename Base>
     class KeyboardListBox : public Base
     {
+    public:
+        std::function<juce::String(int)> nameOf;
+        bool navigate(const juce::KeyPress&, int current);
         bool keyPressed(const juce::KeyPress&) override;
     };
     KeyboardListBox<sf::SmoothListBox> resultsListBox;  // browser-like wheel scrolling (SFTheme.h)
@@ -616,6 +620,11 @@ private:
     };
     IndexLog indexLogBox;
 
+    struct FolderKeys : juce::KeyListener
+    {
+        bool keyPressed(const juce::KeyPress&, juce::Component*) override;
+    } folderKeys;
+    juce::Component::SafePointer<juce::AlertWindow> activeAlert;
     std::unique_ptr<juce::FileChooser> fileChooser;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(SerumFinderAudioProcessorEditor)

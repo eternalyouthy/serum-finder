@@ -35,6 +35,10 @@
  #include <shellapi.h>
  #include <shlobj.h>
  #include <restartmanager.h>
+#elif JUCE_MAC
+ #include <CoreGraphics/CGEventSource.h>
+#elif JUCE_LINUX
+ #include <X11/keysym.h>
 #endif
 
 namespace
@@ -1073,6 +1077,9 @@ struct LockingProcess
 {
     juce::uint32 pid = 0;
     juce::String name;
+    juce::uint64 started = 0;
+
+    bool operator==(const LockingProcess& other) const { return pid == other.pid && started == other.started; }
 };
 
 juce::Array<LockingProcess> findLockingProcesses(const juce::File& targetVst3Dir)
@@ -1143,7 +1150,10 @@ juce::Array<LockingProcess> findLockingProcesses(const juce::File& targetVst3Dir
                     for (const auto& existing : result)
                         if (existing.pid == (juce::uint32) pid) { seen = true; break; }
                     if (!seen)
-                        result.add({ (juce::uint32) pid, appName });
+                    {
+                        const auto start = pi.Process.ProcessStartTime;
+                        result.add({ (juce::uint32) pid, appName, (juce::uint64(start.dwHighDateTime) << 32) | start.dwLowDateTime });
+                    }
                 }
             }
         }
@@ -1226,7 +1236,8 @@ juce::StringArray stopBackendProcesses(const juce::File& projectRoot)
     return killed;
 }
 
-bool forceCloseLockingProcesses(const juce::File& targetVst3Dir, const juce::File& projectRoot, juce::String& outSummary)
+bool forceCloseLockingProcesses(const juce::File& targetVst3Dir, const juce::File& projectRoot,
+                                const juce::Array<LockingProcess>& approved, juce::String& outSummary)
 {
 #if JUCE_WINDOWS
     juce::StringArray closedNames;
@@ -1236,6 +1247,8 @@ bool forceCloseLockingProcesses(const juce::File& targetVst3Dir, const juce::Fil
     const auto locking = findLockingProcesses(targetVst3Dir);
     for (const auto& lp : locking)
     {
+        if (!approved.contains(lp))
+            continue;
         HANDLE h = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, (DWORD) lp.pid);
         if (h != nullptr)
         {
@@ -1281,12 +1294,12 @@ bool forceCloseLockingProcesses(const juce::File& targetVst3Dir, const juce::Fil
     outSummary = "No locking process found. Click Install to try again.";
     return true;
 #elif JUCE_MAC
-    juce::ignoreUnused(targetVst3Dir);
+    juce::ignoreUnused(targetVst3Dir, approved);
     stopBackendProcesses(projectRoot);
     outSummary = "Stopped background Serum Finder services. Click Install to continue.";
     return true;
 #else
-    juce::ignoreUnused(targetVst3Dir);
+    juce::ignoreUnused(targetVst3Dir, approved);
     stopBackendProcesses(projectRoot);
     outSummary = "Stopped background Serum Finder services. Close your DAW if it still uses the plugin, then click Install.";
     return true;
@@ -3119,7 +3132,7 @@ private:
 class SetupPage : public juce::Component, private juce::ListBoxModel
 {
 public:
-    std::function<void()> onInstall, onUninstall;
+    std::function<void()> onInstall, onUninstall, onForceClose;
     DetectedEnv env;
 
     SetupPage()
@@ -3196,7 +3209,7 @@ public:
         addChildComponent(estimateText);
 
         styleButton(forceCloseBtn, sf::kDanger);
-        forceCloseBtn.onClick = [this] { handleForceClose(); };
+        forceCloseBtn.onClick = [this] { if (onForceClose) onForceClose(); };
         addChildComponent(forceCloseBtn);
 
 #if JUCE_WINDOWS
@@ -3284,6 +3297,23 @@ public:
         announcer.say(message);
         resized();
         repaint();
+    }
+
+    void forceClose(const juce::Array<LockingProcess>& approved)
+    {
+        if (forceCloseBtn.hasKeyboardFocus(false))
+            vst3Row.firstControl().grabKeyboardFocus();
+        forceCloseBtn.setEnabled(false);
+        juce::String summary;
+        bool ok = true;
+        for (const auto& dir : installDirs())
+        {
+            juce::String part;
+            ok = forceCloseLockingProcesses(dir, env.projectRoot, approved, part) && ok;
+            if (part.isNotEmpty() && !summary.contains(part))
+                summary << (summary.isEmpty() ? "" : " ") << part;
+        }
+        showStatus(summary, ok);
     }
 
     void clearError()
@@ -3649,23 +3679,6 @@ private:
             }
         if (forceCloseBtn.isVisible())
             clearError();
-    }
-
-    void handleForceClose()
-    {
-        if (forceCloseBtn.hasKeyboardFocus(false))
-            vst3Row.firstControl().grabKeyboardFocus();
-        forceCloseBtn.setEnabled(false);
-        juce::String summary;
-        bool ok = true;
-        for (const auto& dir : installDirs())
-        {
-            juce::String part;
-            ok = forceCloseLockingProcesses(dir, env.projectRoot, part) && ok;
-            if (part.isNotEmpty() && !summary.contains(part))
-                summary << (summary.isEmpty() ? "" : " ") << part;
-        }
-        showStatus(summary, ok);
     }
 
     PathRow s1Row { "Serum 1", false }, s2Row { "Serum 2", false }, vst3Row { "Instrument", true },
@@ -4255,8 +4268,6 @@ public:
         setDescription(spec.message);
         primaryBtn.setButtonText(tr(spec.primary.toRawUTF8()));
         secondaryBtn.setButtonText(tr(spec.secondary.toRawUTF8()));
-        primaryBtn.setDescription(spec.title + ". " + spec.message);
-        secondaryBtn.setDescription(spec.title + ". " + spec.message);
         secondaryBtn.setVisible(spec.secondary.isNotEmpty());
         enterModalState(false);
         toFront(false);
@@ -4367,10 +4378,18 @@ public:
 
     bool keyPressed(const juce::KeyPress& k) override
     {
-        if (isSystemShortcut(k.getModifiers(), [&k](int code) { return k.getKeyCode() == code; }))
+        if (shouldPassThrough(k))
             return false;
 
-        if (a11y::is(k, juce::KeyPress::escapeKey) || a11y::is(k, juce::KeyPress::returnKey))
+        const bool hasConfirmation = secondaryBtn.isVisible();
+        const auto shiftDown = k.getModifiers().isShiftDown();
+        if (hasConfirmation && a11y::is(k, 'Y', false, false, shiftDown))
+        {
+            finish(false);
+            return true;
+        }
+        if (a11y::is(k, juce::KeyPress::escapeKey) || a11y::is(k, juce::KeyPress::returnKey)
+            || (hasConfirmation && a11y::is(k, 'N', false, false, shiftDown)))
         {
             finish(true);
             return true;
@@ -4381,37 +4400,42 @@ public:
                 focused->moveKeyboardFocusToSibling(!k.getModifiers().isShiftDown());
             else
                 primaryBtn.grabKeyboardFocus();
+            return true;
         }
-        else
-        {
-            activateFocusedButton(k);
-        }
-        return true;
+        return activateFocusedButton(k);
     }
 
-    bool keyStateChanged(bool isKeyDown) override
-    {
-        const bool systemShortcut = isSystemShortcut(juce::ModifierKeys::getCurrentModifiers(),
-                                                     juce::KeyPress::isKeyCurrentlyDown);
-        const bool passThrough = systemShortcut || (!isKeyDown && systemShortcutHeld);
-        systemShortcutHeld = systemShortcut;
-        return !passThrough;
-    }
+    bool keyStateChanged(bool) override { return false; }
 
 private:
-    template <typename KeyMatches>
-    static bool isSystemShortcut(juce::ModifierKeys mods, KeyMatches matches)
+    static bool shouldPassThrough(const juce::KeyPress& key)
     {
-        if (mods.isAltDown() && (matches(juce::KeyPress::F4Key) || matches(juce::KeyPress::tabKey)))
+        const auto mods = key.getModifiers();
+        if (mods.isAltDown() || mods.isCommandDown() || mods.isCtrlDown())
             return true;
-       #if JUCE_MAC
-        if (mods.isCommandDown() && (matches('Q') || matches('q')))
-            return true;
-       #endif
+
+        // JUCE does not report screen-reader modifiers in ModifierKeys.
+       #if JUCE_WINDOWS
+        return (GetKeyState(VK_INSERT) & 0x8000) != 0 || (GetKeyState(VK_CAPITAL) & 0x8000) != 0
+            || ((GetKeyState(VK_NUMLOCK) & 1) == 0 && (GetKeyState(VK_NUMPAD0) & 0x8000) != 0);
+       #elif JUCE_MAC
+        constexpr CGKeyCode capsLockKey = 0x39;
+        return CGEventSourceKeyState(kCGEventSourceStateCombinedSessionState, capsLockKey);
+       #elif JUCE_LINUX
+        return juce::KeyPress::isKeyCurrentlyDown(juce::KeyPress::insertKey)
+            || juce::KeyPress::isKeyCurrentlyDown(XK_Caps_Lock);
+       #else
         return false;
+       #endif
     }
 
-    bool systemShortcutHeld = false;
+    class ActionButton : public juce::TextButton
+    {
+        bool keyPressed(const juce::KeyPress& key) override
+        {
+            return !shouldPassThrough(key) && juce::TextButton::keyPressed(key);
+        }
+    };
     static constexpr int kPad = 24;
     static constexpr float kBadge = 40.0f;
 
@@ -4445,7 +4469,7 @@ private:
     juce::Component::SafePointer<juce::Component> restoreFocus, fallbackFocus;
     Spec spec;
     std::function<void(bool)> onDone;
-    juce::TextButton primaryBtn, secondaryBtn;
+    ActionButton primaryBtn, secondaryBtn;
     juce::Rectangle<int> card, titleArea, messageArea;
 };
 
@@ -4519,7 +4543,8 @@ public:
         updateHeaderLabels();
 
         setup.onInstall = [this] { install(); };
-        setup.onUninstall = [this] { uninstall(); };
+        setup.onUninstall = [this] { confirmUninstall(); };
+        setup.onForceClose = [this] { confirmForceClose(); };
         indexPage.onPauseResume = [this] {
             if (indexPage.isPausing())
                 return;
@@ -4575,7 +4600,7 @@ public:
     int indexedSoFar() const { return lastProgress.indexed; }
     int totalPresets() const { return lastProgress.total; }
 
-    bool keyPressed(const juce::KeyPress& key) override { return activateFocusedButton(key); }
+    bool keyPressed(const juce::KeyPress& key) override { return !dialog.isShowing() && activateFocusedButton(key); }
 
     void paint(juce::Graphics& g) override
     {
@@ -4763,6 +4788,10 @@ private:
     void showStep(int s, const juce::String& result = {})
     {
         juce::Component* pages[] { &setup, &indexPage, &done };
+        constexpr int pageCount = (int) (sizeof(pages) / sizeof(*pages));
+        if (s < 0 || s >= pageCount)
+            return;
+
         const auto previous = activeStep;
         activeStep = s;
         pageAnnouncer.clear();
@@ -4770,13 +4799,18 @@ private:
         pages[s]->setVisible(true);
         if (previous != s && pages[previous]->hasKeyboardFocus(true))
             activeFirstControl().grabKeyboardFocus();
-        for (int i = 0; i < 3; ++i)
+        for (int i = 0; i < pageCount; ++i)
             if (i != s)
                 pages[i]->setVisible(false);
 
         juce::Component::SafePointer<InstallerContentComponent> safe(this);
         juce::MessageManager::callAsync([safe, s, previous, result] {
-            if (safe == nullptr || safe->activeStep != s || safe->dialog.isShowing() || safe->about != nullptr)
+            if (safe == nullptr || safe->activeStep != s)
+                return;
+            if (previous != s)
+                if (auto* handler = safe->getAccessibilityHandler())
+                    handler->notifyAccessibilityEvent(juce::AccessibilityEvent::structureChanged);
+            if (safe->dialog.isShowing() || safe->about != nullptr)
                 return;
             auto& target = safe->activeFirstControl();
             if (target.isShowing() && target.isEnabled())
@@ -4807,6 +4841,53 @@ private:
         indexPage.setInstalledTo(msg);
         showStep(1);
         startIndexing();
+    }
+
+    void confirmForceClose()
+    {
+        if (dialog.isShowing())
+            return;
+
+        juce::Array<LockingProcess> approved;
+        juce::StringArray names;
+        for (const auto& dir : setup.installDirs())
+            for (const auto& process : findLockingProcesses(dir))
+            {
+                approved.addIfNotAlreadyThere(process);
+                names.addIfNotAlreadyThere(process.name, true);
+            }
+
+        ConfirmOverlay::Spec s;
+        s.title = tr("Force close running processes?");
+        s.message = names.isEmpty() ? tr("No locking applications were detected.")
+                                   : trf("Running applications: {0}.\n\nUnsaved projects in these applications will be lost.",
+                                         { names.joinIntoString(", ") });
+        s.message += tr("\n\nSerum Finder background services will also be stopped.");
+        s.primary = "Cancel";
+        s.secondary = "Force close";
+        juce::Component::SafePointer<InstallerContentComponent> safe(this);
+        dialog.show(s, [safe, approved = std::move(approved)](bool cancel) {
+            if (safe != nullptr && !cancel)
+                safe->setup.forceClose(approved);
+        }, activeFirstControl());
+    }
+
+    void confirmUninstall()
+    {
+        if (dialog.isShowing())
+            return;
+
+        ConfirmOverlay::Spec s;
+        s.title = tr("Uninstall Serum Finder?");
+        s.message = tr("This removes the installed Serum Finder plugin files, desktop app, and its local components. "
+                       "Your preset index will be kept.");
+        s.primary = "Cancel";
+        s.secondary = "Uninstall";
+        juce::Component::SafePointer<InstallerContentComponent> safe(this);
+        dialog.show(s, [safe](bool cancel) {
+            if (safe != nullptr && !cancel)
+                safe->uninstall();
+        }, activeFirstControl());
     }
 
     void uninstall()
@@ -5077,7 +5158,11 @@ public:
         sfi18n::setRussian(tokens.contains("--ru") || (!tokens.contains("--en") && sf::loadLanguagePreference() == "ru"));
         mainWindow = std::make_unique<InstallerWindow>();
         if (const int i = tokens.indexOf("--preview-page"); i >= 0 && i + 1 < tokens.size())
-            mainWindow->preview(tokens[i + 1].getIntValue());
+        {
+            const auto page = tokens[i + 1].unquoted();
+            if (page == "0" || page == "1" || page == "2")
+                mainWindow->preview(page.getIntValue());
+        }
         if (tokens.contains("--dark"))
             mainWindow->setDarkForPreview(true);
         if (tokens.contains("--preview-dialog"))

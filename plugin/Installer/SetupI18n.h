@@ -253,6 +253,18 @@ inline const std::unordered_map<std::string, const char*>& table()
         { "Finish", "Завершить" },
 
         // Dialogs
+        { "Cancel", u8"Отмена" },
+        { "Force close running processes?", u8"Завершить запущенные процессы?" },
+        { "No locking applications were detected.", u8"Приложения, блокирующие файлы, не обнаружены." },
+        { "Running applications: {0}.\n\nUnsaved projects in these applications will be lost.",
+          u8"Запущенные приложения: {0}.\n\nНесохранённые проекты в этих приложениях будут потеряны." },
+        { "\n\nSerum Finder background services will also be stopped.",
+          u8"\n\nФоновые службы Serum Finder также будут остановлены." },
+        { "Uninstall Serum Finder?", u8"Удалить Serum Finder?" },
+        { "This removes the installed Serum Finder plugin files, desktop app, and its local components. "
+          "Your preset index will be kept.",
+          u8"Будут удалены установленные файлы плагинов Serum Finder, настольное приложение и его локальные компоненты. "
+          u8"Индекс пресетов будет сохранён." },
         { "Setup is still installing components", "Установщик ещё ставит компоненты" },
         { "Closing now stops the Python setup. You can run it again next time.",
           "Если закрыть сейчас, установка Python прервётся. Её можно запустить снова в следующий раз." },
