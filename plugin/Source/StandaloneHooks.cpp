@@ -147,7 +147,8 @@ private:
             editor->addKeyListener(this);
         if (auto* combo = dynamic_cast<juce::ComboBox*>(&component))
         {
-            combo->setLookAndFeel(&settingsLookAndFeel);
+            if (&combo->getLookAndFeel() != &settingsLookAndFeel)
+                combo->setLookAndFeel(&settingsLookAndFeel);
             combo->addKeyListener(this);
             combo->addListener(this);
         }
@@ -193,10 +194,14 @@ private:
 
     void handleAsyncUpdate() override
     {
-        clearWatched();
+        const juce::ScopedValueSetter<bool> guard(configuring, true);
+        clearWatched(false);
         auto* window = dynamic_cast<juce::DialogWindow*>(dialog.getComponent());
         if (window == nullptr || !window->isShowing())
+        {
+            clearWatched(true);
             return;
+        }
         if (auto* content = window->getContentComponent())
         {
             // JUCE's settings content wraps the selector and an optional mute button.
@@ -268,7 +273,11 @@ private:
         return false;
     }
 
-    void componentChildrenChanged(Component&) override { triggerAsyncUpdate(); }
+    void componentChildrenChanged(Component&) override
+    {
+        if (!configuring)
+            triggerAsyncUpdate();
+    }
 
     void componentVisibilityChanged(Component& component) override
     {
@@ -297,14 +306,15 @@ private:
         });
     }
 
-    void clearWatched()
+    void clearWatched(bool resetLookAndFeel = true)
     {
+        const juce::ScopedValueSetter<bool> guard(configuring, true);
         for (const auto& component : watched)
             if (auto* live = component.getComponent())
             {
                 if (auto* combo = dynamic_cast<juce::ComboBox*>(live))
                 {
-                    if (&combo->getLookAndFeel() == &settingsLookAndFeel)
+                    if (resetLookAndFeel && &combo->getLookAndFeel() == &settingsLookAndFeel)
                         combo->setLookAndFeel(nullptr);
                     combo->removeListener(this);
                 }
@@ -330,6 +340,7 @@ private:
     }
 
     juce::Desktop& desktop;
+    bool configuring = false;
     SafeComponent dialog;
     SafeComponent opener, changedCombo;
     juce::String changedTitle;
