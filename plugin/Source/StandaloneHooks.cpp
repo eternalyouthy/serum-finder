@@ -17,6 +17,7 @@
  #ifdef Component
   #undef Component
  #endif
+ #include "A11y/PopupKeys.h"
  #if JUCE_WINDOWS && JUCE_USE_CUSTOM_PLUGIN_STANDALONE_APP
   #include "A11y/FocusRestore.h"
  #endif
@@ -48,12 +49,22 @@ bool containsDeviceSelector(Component& component)
 
 class SettingsDialogA11y final : private juce::DeletedAtShutdown, private juce::FocusChangeListener,
                                  private juce::ComponentListener, private juce::KeyListener,
-                                 private juce::AsyncUpdater
+                                 private juce::ComboBox::Listener, private juce::AsyncUpdater
 {
 public:
     explicit SettingsDialogA11y(juce::Desktop& desktopIn) : desktop(desktopIn)
     {
         desktop.addFocusChangeListener(this);
+       #if !(JUCE_WINDOWS && JUCE_USE_CUSTOM_PLUGIN_STANDALONE_APP)
+        // The stock standalone window finishes construction after the editor.
+        juce::MessageManager::callAsync([] {
+            if (auto* options = dynamic_cast<juce::Button*>(findOpener(juce::Desktop::getInstance())))
+                options->onClick = [] {
+                    if (auto* menu = Component::getCurrentlyModalComponent())
+                        a11y::PopupKeys::prepare(*menu, "Options");
+                };
+        });
+       #endif
     }
 
     ~SettingsDialogA11y() override
@@ -79,7 +90,7 @@ private:
                     content != nullptr && containsDeviceSelector(*content))
                 {
                     dialog = window;
-                    opener = findOpener();
+                    opener = findOpener(desktop);
                     window->addComponentListener(this);
                     window->addKeyListener(this);
                     triggerAsyncUpdate();
@@ -87,7 +98,7 @@ private:
                 }
     }
 
-    Component* findOpener() const
+    static Component* findOpener(juce::Desktop& desktop)
     {
         for (int i = 0; i < desktop.getNumComponents(); ++i)
             if (auto* window = dynamic_cast<juce::StandaloneFilterWindow*>(desktop.getComponent(i)))
@@ -102,6 +113,25 @@ private:
         return nullptr;
     }
 
+    class SettingsLookAndFeel final : public juce::LookAndFeel_V4
+    {
+    public:
+        juce::PopupMenu::Options getOptionsForComboBoxPopupMenu(juce::ComboBox& box, juce::Label& label) override
+        {
+            popupTitle = box.getTitle();
+            // Focus the checked item only after the popup is visible to UIA.
+            return LookAndFeel_V4::getOptionsForComboBoxPopupMenu(box, label).withInitiallySelectedItem(0);
+        }
+
+        void preparePopupMenuWindow(Component& menu) override
+        {
+            a11y::PopupKeys::prepare(menu, popupTitle);
+        }
+
+    private:
+        juce::String popupTitle;
+    } settingsLookAndFeel;
+
     void configure(Component& component)
     {
         watched.emplace_back(&component);
@@ -115,6 +145,12 @@ private:
             component.setWantsKeyboardFocus(true);
         if (editor != nullptr)
             editor->addKeyListener(this);
+        if (auto* combo = dynamic_cast<juce::ComboBox*>(&component))
+        {
+            combo->setLookAndFeel(&settingsLookAndFeel);
+            combo->addKeyListener(this);
+            combo->addListener(this);
+        }
 
         if (takesLabel && component.getTitle().isEmpty())
             if (auto* parent = component.getParentComponent())
@@ -144,6 +180,17 @@ private:
             configure(*child);
     }
 
+    void comboBoxChanged(juce::ComboBox* box) override
+    {
+        // JUCE calls listeners before the selector's onChange rebuilds its children.
+        if (box->hasKeyboardFocus(true))
+        {
+            changedCombo = box;
+            changedTitle = box->getTitle();
+            triggerAsyncUpdate();
+        }
+    }
+
     void handleAsyncUpdate() override
     {
         clearWatched();
@@ -157,7 +204,21 @@ private:
             configure(*content);
         }
 
-        juce::MessageManager::callAsync([safe = Component::SafePointer<juce::DialogWindow>(window)] {
+        auto target = changedCombo;
+        const bool rebuilt = target == nullptr && changedTitle.isNotEmpty();
+        if (rebuilt)
+            for (const auto& child : watched)
+                if (auto* box = dynamic_cast<juce::ComboBox*>(child.getComponent());
+                    box != nullptr && box->getTitle() == changedTitle)
+                {
+                    target = box;
+                    break;
+                }
+        changedCombo = nullptr;
+        changedTitle.clear();
+
+        SafeComponent fallback(rebuilt ? Component::getCurrentlyFocusedComponent() : nullptr);
+        juce::MessageManager::callAsync([safe = Component::SafePointer<juce::DialogWindow>(window), target, fallback] {
             if (safe == nullptr || !safe->isShowing() || safe->isCurrentlyBlockedByAnotherModalComponent())
                 return;
             auto* peer = safe->getPeer();
@@ -165,6 +226,13 @@ private:
             auto* content = safe->getContentComponent();
             if (peer == nullptr || !peer->isFocused() || content == nullptr)
                 return;
+            if (target != nullptr && target->isShowing() && target->isEnabled() && safe->isParentOf(target)
+                && (focused == nullptr || focused == safe.getComponent() || focused == fallback.getComponent()
+                    || !focused->isShowing()))
+            {
+                target->grabKeyboardFocus();
+                return;
+            }
             if (focused != nullptr && safe->isParentOf(focused) && focused->getWantsKeyboardFocus()
                 && focused->isShowing() && focused->isEnabled())
                 return;
@@ -173,8 +241,10 @@ private:
         });
     }
 
-    bool keyPressed(const KeyPress& key, Component*) override
+    bool keyPressed(const KeyPress& key, Component* source) override
     {
+        if (auto* combo = dynamic_cast<juce::ComboBox*>(source); combo != nullptr && a11y::PopupKeys::comboKey(*combo, key))
+            return true;
         if (key == KeyPress::escapeKey)
         {
             for (const auto& component : watched)
@@ -232,6 +302,12 @@ private:
         for (const auto& component : watched)
             if (auto* live = component.getComponent())
             {
+                if (auto* combo = dynamic_cast<juce::ComboBox*>(live))
+                {
+                    if (&combo->getLookAndFeel() == &settingsLookAndFeel)
+                        combo->setLookAndFeel(nullptr);
+                    combo->removeListener(this);
+                }
                 live->removeComponentListener(this);
                 live->removeKeyListener(this);
             }
@@ -241,6 +317,8 @@ private:
     void detach()
     {
         cancelPendingUpdate();
+        changedCombo = nullptr;
+        changedTitle.clear();
         clearWatched();
         if (dialog != nullptr)
         {
@@ -253,7 +331,8 @@ private:
 
     juce::Desktop& desktop;
     SafeComponent dialog;
-    SafeComponent opener;
+    SafeComponent opener, changedCombo;
+    juce::String changedTitle;
     std::vector<SafeComponent> watched;
 };
 
@@ -294,10 +373,13 @@ public:
                 options->onClick = [opener] {
                     // JUCE's button listener opens the menu before onClick runs.
                     if (auto* menu = getCurrentlyModalComponent())
+                    {
+                        a11y::PopupKeys::prepare(*menu, "Options");
                         juce::ModalComponentManager::getInstance()->attachCallback(
                             menu, juce::ModalCallbackFunction::create([opener](int) {
                                 a11y::restoreFocusAfterDismissal(opener);
                             }));
+                    }
                 };
                 break;
             }

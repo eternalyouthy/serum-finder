@@ -468,6 +468,7 @@ private:
         void showMenu(juce::PopupMenu&, const juce::PopupMenu::Options&, const juce::String& title,
                       std::function<void(int)> callback);
         void preparePopupMenuWindow(juce::Component&) override;
+        juce::PopupMenu::Options getOptionsForComboBoxPopupMenu(juce::ComboBox&, juce::Label&) override;
 
     private:
         juce::String popupTitle;

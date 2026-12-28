@@ -19,6 +19,7 @@
 #include "../Source/SFAbout.h"
 #include "../Source/SFIndexSpeed.h"
 #include "A11y/A11yKeys.h"
+#include "A11y/PopupKeys.h"
 #include "A11y/AccessibleToggleButton.h"
 #include "A11y/FocusRestore.h"
 #include "A11y/ScreenReaderAnnouncer.h"
@@ -5017,7 +5018,7 @@ private:
     {
     public:
         using sf::LookAndFeel::LookAndFeel;
-        void preparePopupMenuWindow(juce::Component& window) override { window.setTitle(tr("Language")); }
+        void preparePopupMenuWindow(juce::Component& window) override { a11y::PopupKeys::prepare(window, tr("Language")); }
     } lf;
     static constexpr int kHeaderH = 80;
     juce::SharedResourcePointer<sf::Logo> logo;
@@ -5156,6 +5157,20 @@ public:
         }
         // English unless the user picked Russian before (ui.json); --ru / --en override for design checks
         sfi18n::setRussian(tokens.contains("--ru") || (!tokens.contains("--en") && sf::loadLanguagePreference() == "ru"));
+       #if JUCE_WINDOWS
+        // UIA events are suppressed until JUCE returns from initialise().
+        juce::MessageManager::callAsync([this, tokens] {
+            if (juce::JUCEApplicationBase::getInstance() == this && mainWindow == nullptr
+                && !juce::MessageManager::getInstance()->hasStopMessageBeenSent())
+                createMainWindow(tokens);
+        });
+       #else
+        createMainWindow(tokens);
+       #endif
+    }
+
+    void createMainWindow(const juce::StringArray& tokens)
+    {
         mainWindow = std::make_unique<InstallerWindow>();
         if (const int i = tokens.indexOf("--preview-page"); i >= 0 && i + 1 < tokens.size())
         {

@@ -5,6 +5,7 @@
 #include "SFIndexSpeed.h"
 #include "A11y/ModalOverlay.h"
 #include "A11y/FocusRestore.h"
+#include "A11y/PopupKeys.h"
 #include <cmath>
 #include <utility>
 
@@ -4025,27 +4026,26 @@ void SerumFinderAudioProcessorEditor::EditorLookAndFeel::showMenu(juce::PopupMen
 
 void SerumFinderAudioProcessorEditor::EditorLookAndFeel::preparePopupMenuWindow(juce::Component& window)
 {
-    window.setTitle(popupTitle.isNotEmpty() ? popupTitle : juce::String("Serum Finder options"));
+    a11y::PopupKeys::prepare(window, popupTitle.isNotEmpty() ? popupTitle : juce::String("Serum Finder options"));
+    popupTitle.clear();
 }
 
-static bool selectComboEndpoint(juce::ComboBox& box, const juce::KeyPress& key)
+juce::PopupMenu::Options SerumFinderAudioProcessorEditor::EditorLookAndFeel::getOptionsForComboBoxPopupMenu(
+    juce::ComboBox& box, juce::Label& label)
 {
-    if (!a11y::is(key, juce::KeyPress::homeKey) && !a11y::is(key, juce::KeyPress::endKey))
-        return false;
-    box.setSelectedItemIndex(key.isKeyCode(juce::KeyPress::homeKey) ? 0 : box.getNumItems() - 1,
-                             juce::sendNotificationSync);
-    return true;
+    popupTitle = box.getTitle();
+    return sf::LookAndFeel::getOptionsForComboBoxPopupMenu(box, label).withInitiallySelectedItem(0);
 }
 
 bool SerumFinderAudioProcessorEditor::SynthFilterBox::keyPressed(const juce::KeyPress& key)
 {
-    return selectComboEndpoint(*this, key) || juce::ComboBox::keyPressed(key);
+    return a11y::PopupKeys::comboKey(*this, key) || juce::ComboBox::keyPressed(key);
 }
 
 bool SerumFinderAudioProcessorEditor::FolderKeys::keyPressed(const juce::KeyPress& key, juce::Component* source)
 {
     auto* box = dynamic_cast<juce::ComboBox*>(source);
-    return box != nullptr && selectComboEndpoint(*box, key);
+    return box != nullptr && a11y::PopupKeys::comboKey(*box, key);
 }
 
 void SerumFinderAudioProcessorEditor::showRecordSourceMenu()
