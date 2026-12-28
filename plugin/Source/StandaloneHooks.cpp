@@ -13,6 +13,10 @@
  #include <juce_gui_extra/juce_gui_extra.h>
  #include <juce_audio_utils/juce_audio_utils.h>
  #include <juce_audio_plugin_client/Standalone/juce_StandaloneFilterWindow.h>
+ // JUCE's standalone headers may define Component as a macro on Windows; keep juce::Component unambiguous.
+ #ifdef Component
+  #undef Component
+ #endif
 
 namespace sf
 {
