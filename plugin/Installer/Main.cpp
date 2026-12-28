@@ -20,6 +20,7 @@
 #include "../Source/SFIndexSpeed.h"
 #include "A11y/A11yKeys.h"
 #include "A11y/AccessibleToggleButton.h"
+#include "A11y/FocusRestore.h"
 #include "A11y/ScreenReaderAnnouncer.h"
 #include "SetupI18n.h"
 
@@ -2189,17 +2190,16 @@ public:
     FolderRow()
     {
         styleButton(removeBtn, sf::kLink);
-        removeBtn.setWantsKeyboardFocus(true);
+        // Keyboard users remove the selected item with Delete; the list keeps focus.
+        removeBtn.setWantsKeyboardFocus(false);
+        removeBtn.setMouseClickGrabsKeyboardFocus(false);
         removeBtn.onClick = [this] { if (auto remove = onRemove) remove(); };
         addAndMakeVisible(removeBtn);
     }
 
-    void setFolder(const PresetFolder& f, bool onScreen, juce::ListBox& list)
+    void setFolder(const PresetFolder& f)
     {
-        if (hasKeyboardFocus(true) && (!onScreen || f.path != folder.path))
-            list.grabKeyboardFocus();
         folder = f;
-        removeBtn.setWantsKeyboardFocus(onScreen);
         lookAndFeelChanged();
         repaint();
     }
@@ -3138,18 +3138,18 @@ public:
             captureRow.setPath(saved.isNotEmpty() ? saved : env.defaultVst3Dir);
         }
 #if JUCE_MAC
-        s1Row.onChange = [this] { choose(false, "Select Serum 1 (Serum.vst or Serum.vst3)", "*.vst;*.vst3", [this](juce::File f) { s1Row.setPath(f.getFullPathName()); }); };
-        s2Row.onChange = [this] { choose(false, "Select Serum 2 (Serum2.vst3)", "*.vst3", [this](juce::File f) { s2Row.setPath(f.getFullPathName()); }); };
+        s1Row.onChange = [this] { choose(s1Row.firstControl(), false, "Select Serum 1 (Serum.vst or Serum.vst3)", "*.vst;*.vst3", [this](juce::File f) { s1Row.setPath(f.getFullPathName()); }); };
+        s2Row.onChange = [this] { choose(s2Row.firstControl(), false, "Select Serum 2 (Serum2.vst3)", "*.vst3", [this](juce::File f) { s2Row.setPath(f.getFullPathName()); }); };
 #elif JUCE_WINDOWS
-        s1Row.onChange = [this] { choose(false, "Select Serum 1 (Serum_x64.dll or Serum.vst3)", "*.dll;*.vst3", [this](juce::File f) { s1Row.setPath(f.getFullPathName()); }); };
-        s2Row.onChange = [this] { choose(true, "Select the Serum2.vst3 folder", "*.vst3", [this](juce::File f) { s2Row.setPath(f.getFullPathName()); }); };
+        s1Row.onChange = [this] { choose(s1Row.firstControl(), false, "Select Serum 1 (Serum_x64.dll or Serum.vst3)", "*.dll;*.vst3", [this](juce::File f) { s1Row.setPath(f.getFullPathName()); }); };
+        s2Row.onChange = [this] { choose(s2Row.firstControl(), true, "Select the Serum2.vst3 folder", "*.vst3", [this](juce::File f) { s2Row.setPath(f.getFullPathName()); }); };
 #else
         // yabridge wrappers: ~/.vst3/yabridge/Serum.vst3 (a folder) or ~/.vst/yabridge/Serum_x64.so
-        s1Row.onChange = [this] { choose(true, "Select Serum.vst3 (yabridge: ~/.vst3/yabridge)", "*.vst3", [this](juce::File f) { s1Row.setPath(f.getFullPathName()); }); };
-        s2Row.onChange = [this] { choose(true, "Select Serum2.vst3 (yabridge: ~/.vst3/yabridge)", "*.vst3", [this](juce::File f) { s2Row.setPath(f.getFullPathName()); }); };
+        s1Row.onChange = [this] { choose(s1Row.firstControl(), true, "Select Serum.vst3 (yabridge: ~/.vst3/yabridge)", "*.vst3", [this](juce::File f) { s1Row.setPath(f.getFullPathName()); }); };
+        s2Row.onChange = [this] { choose(s2Row.firstControl(), true, "Select Serum2.vst3 (yabridge: ~/.vst3/yabridge)", "*.vst3", [this](juce::File f) { s2Row.setPath(f.getFullPathName()); }); };
 #endif
         vst3Row.onChange = [this] {
-            choose(true, tr("Select the VST3 folder for Serum Finder (instrument)"), {}, [this](juce::File f) {
+            choose(vst3Row.firstControl(), true, tr("Select the VST3 folder for Serum Finder (instrument)"), {}, [this](juce::File f) {
                 // The capture effect follows the instrument unless it was put somewhere else.
                 if (captureRow.getPath() == vst3Row.getPath())
                     captureRow.setPath(f.getFullPathName());
@@ -3158,7 +3158,7 @@ public:
             });
         };
         captureRow.onChange = [this] {
-            choose(true, tr("Select the VST3 folder for Serum Finder Capture (mixer effect)"), {}, [this](juce::File f) {
+            choose(captureRow.firstControl(), true, tr("Select the VST3 folder for Serum Finder Capture (mixer effect)"), {}, [this](juce::File f) {
                 captureRow.setPath(f.getFullPathName());
                 refreshInUseWarning();
             });
@@ -3167,6 +3167,15 @@ public:
             addAndMakeVisible(c);
 
         folderList.setModel(this);
+        folderList.onFocus = [this] {
+            if (env.folders.isEmpty())
+                return;
+            const int row = folderList.getSelectedRow();
+            if (row < 0)
+                folderList.selectRow(0);
+            else
+                selectedRowsChanged(row);
+        };
         folderList.setRowHeight(52);
         addAndMakeVisible(folderList);
 
@@ -3218,7 +3227,7 @@ public:
         runPythonJob(PythonEnvJob::Mode::Check);
     }
 
-    ~SetupPage() override { pyJob.reset(); }
+    ~SetupPage() override { folderList.setModel(nullptr); pyJob.reset(); }
 
     std::unique_ptr<juce::AccessibilityHandler> createAccessibilityHandler() override
     {
@@ -3415,14 +3424,20 @@ private:
             return {};
         const auto& folder = env.folders.getReference(row);
         const auto path = juce::File(folder.path).isDirectory() ? folder.path : tr("Folder not found: ") + folder.path;
-        const auto count = folder.presetCount >= 0 ? trf("{0} presets", { withThousands(folder.presetCount) })
-                                                   : tr("Preset count unavailable");
-        return folderName(folder) + ": " + path + ". " + count;
+        juce::StringArray counts;
+        if (folder.serum1Count > 0)
+            counts.add(withThousands(folder.serum1Count) + " Serum 1");
+        if (folder.serum2Count > 0)
+            counts.add(withThousands(folder.serum2Count) + " Serum 2");
+        if (counts.isEmpty())
+            counts.add(folder.presetCount < 0 ? tr("Preset count unavailable")
+                                              : trf("{0} presets", { withThousands(folder.presetCount) }));
+        return folderName(folder) + ", " + counts.joinIntoString(", ") + ", " + path;
     }
 
     void selectedRowsChanged(int row) override
     {
-        if (folderList.hasKeyboardFocus(false))
+        if (folderList.hasKeyboardFocus(false) && row >= 0)
             announcer.sayLatest(getNameForRow(row));
     }
 
@@ -3461,17 +3476,14 @@ private:
             delete existing;
             comp = new FolderRow();
         }
-        const auto view = folderList.getViewport()->getViewArea();
-        const int rowHeight = folderList.getRowHeight();
-        const bool onScreen = row * rowHeight < view.getBottom() && (row + 1) * rowHeight > view.getY();
-        comp->setFolder(env.folders.getReference(row), onScreen, folderList);
+        comp->setFolder(env.folders.getReference(row));
         comp->onRemove = [this, row] { removeFolder(row); };
         return comp;
     }
 
     void addFolder()
     {
-        choose(true, tr("Add a preset folder"), {}, [this](juce::File dir) {
+        choose(addFolderBtn, true, tr("Add a preset folder"), {}, [this](juce::File dir) {
             for (const auto& f : env.folders)
                 if (juce::File(f.path) == dir)
                     return;
@@ -3538,9 +3550,16 @@ private:
         installBtn.setEnabled(enabled);
         const auto pythonRequired = tr("Set up Python first (see the banner above)");
         installBtn.setTooltip(pyBanner.isReady() ? juce::String() : pythonRequired);
-        installBtn.setDescription(installBusy ? tr("Installing...")
-                                  : !pyBanner.isReady() ? pythonRequired
-                                  : env.folders.isEmpty() ? tr("Add a preset folder before installing.") : juce::String());
+        const auto reason = installBusy ? tr("Installing...")
+                          : !pyBanner.isReady() ? pythonRequired
+                          : env.folders.isEmpty() ? tr("Add a preset folder before installing.") : juce::String();
+        juce::StringArray status;
+        if (auto summary = estimateText.getTitle(); summary.isNotEmpty())
+            status.add(summary);
+        if (reason.isNotEmpty())
+            status.add(reason);
+        installBtn.setDescription(status.joinIntoString(". "));
+        addFolderBtn.setDescription(status.joinIntoString(". "));
     }
 
     void runPythonJob(PythonEnvJob::Mode mode)
@@ -3584,7 +3603,8 @@ private:
         return s + trf(" \xc2\xb7 first indexing ~{0}", { formatMinutes(minutes) });
     }
 
-    void choose(bool folder, const juce::String& title, const juce::String& patterns, std::function<void(juce::File)> done)
+    void choose(juce::Component& opener, bool folder, const juce::String& title, const juce::String& patterns,
+                std::function<void(juce::File)> done)
     {
         chooser = std::make_unique<juce::FileChooser>(title, juce::File(), patterns);
         const int flags = juce::FileBrowserComponent::openMode |
@@ -3592,7 +3612,12 @@ private:
                           // folder-only picker, so a file picker must ask for files alone.
                           (folder ? juce::FileBrowserComponent::canSelectDirectories
                                   : juce::FileBrowserComponent::canSelectFiles);
-        chooser->launchAsync(flags, [done](const juce::FileChooser& fc) {
+        juce::Component::SafePointer<SetupPage> safe(this);
+        juce::Component::SafePointer<juce::Component> trigger(&opener);
+        chooser->launchAsync(flags, [safe, trigger, done](const juce::FileChooser& fc) {
+            a11y::restoreFocusAfterDismissal(trigger);
+            if (safe == nullptr)
+                return;
             auto f = fc.getResult();
             if (f != juce::File())
                 done(f);
@@ -3656,7 +3681,14 @@ private:
     PathRow s1Row { "Serum 1", false }, s2Row { "Serum 2", false }, vst3Row { "Instrument", true },
         captureRow { "Capture (FX)", true };
     a11y::AccessibleToggleButton cfaToggle { "Allow Python renderer in Windows Defender Controlled Folder Access" };
-    juce::ListBox folderList;
+    class FolderList : public juce::ListBox
+    {
+    public:
+        std::function<void()> onFocus;
+
+    private:
+        void focusGained(FocusChangeType) override { if (onFocus) onFocus(); }
+    } folderList;
     juce::TextButton addFolderBtn { "+ Add folder" }, installBtn { "Install" }, uninstallBtn { "Uninstall" };
     juce::TextButton forceCloseBtn { "Force close" };
     juce::Label errorLabel;
@@ -4502,6 +4534,13 @@ public:
 
     bool isIndexing() const { return runner != nullptr; }
 
+    juce::Component* initialFocusTarget()
+    {
+        auto& target = activeFirstControl();
+        return target.isShowing() && target.isEnabled() && !target.isCurrentlyBlockedByAnotherModalComponent()
+            ? &target : nullptr;
+    }
+
     // Design check only (`SerumFinderSetup.exe --preview-page 1|2`): shows a page with sample data.
     void previewPage(int page)
     {
@@ -4570,8 +4609,7 @@ public:
                 if (safe != nullptr && safe->about != nullptr)
                 {
                     safe->about->exitModalState(0);
-                    if (safe->logoLink.isShowing() && !safe->dialog.isShowing())
-                        safe->logoLink.grabKeyboardFocus();
+                    safe->about->restoreFocus(safe->logoLink);
                     safe->about.reset();
                 }
             });
@@ -4592,8 +4630,10 @@ public:
         }
         about->setBounds(getLocalBounds());
         if (!about->isCurrentlyModal(false))
-            about->enterModalState(true);
-        about->toFront(false);
+        {
+            about->enterModalState(false);
+            about->open();
+        }
     }
 
     void requestClose(std::function<void()> closeNow)
@@ -4663,10 +4703,11 @@ private:
         m.addItem(1, "English", true, !sfi18n::isRussian());
         m.addItem(2, juce::String::fromUTF8("\xd0\xa0\xd1\x83\xd1\x81\xd1\x81\xd0\xba\xd0\xb8\xd0\xb9"), true, sfi18n::isRussian());
         juce::Component::SafePointer<InstallerContentComponent> safe(this);
-        m.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&langButton), [safe](int result) {
-            if (safe == nullptr || result == 0)
-                return;
-            safe->setLanguage(result == 2);
+        juce::Component::SafePointer<juce::Component> opener(&langButton);
+        m.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&langButton), [safe, opener](int result) {
+            if (safe != nullptr && result != 0)
+                safe->setLanguage(result == 2);
+            a11y::restoreFocusAfterDismissal(opener);
         });
     }
 
@@ -4719,13 +4760,14 @@ private:
                 pages[i]->setVisible(false);
 
         juce::Component::SafePointer<InstallerContentComponent> safe(this);
-        juce::MessageManager::callAsync([safe, s, result] {
+        juce::MessageManager::callAsync([safe, s, previous, result] {
             if (safe == nullptr || safe->activeStep != s || safe->dialog.isShowing() || safe->about != nullptr)
                 return;
             auto& target = safe->activeFirstControl();
             if (target.isShowing() && target.isEnabled())
             {
-                target.grabKeyboardFocus();
+                if (previous != s && safe->hasKeyboardFocus(true))
+                    target.grabKeyboardFocus();
                 auto text = safe->stepper.getTitle();
                 if (result.isNotEmpty())
                     text += ". " + result;
@@ -4875,7 +4917,12 @@ private:
             indexPage.setError(message);
     }
 
-    sf::LookAndFeel lf;
+    class SetupLookAndFeel : public sf::LookAndFeel
+    {
+    public:
+        using sf::LookAndFeel::LookAndFeel;
+        void preparePopupMenuWindow(juce::Component& window) override { window.setTitle(tr("Language")); }
+    } lf;
     static constexpr int kHeaderH = 80;
     juce::SharedResourcePointer<sf::Logo> logo;
     juce::Rectangle<float> logoArea() const { return { 28.0f, (kHeaderH - 54) * 0.5f, (float) getWidth() - 28.0f - 130.0f, 54.0f }; }
@@ -4903,10 +4950,41 @@ public:
         : DocumentWindow("Serum Finder Setup", juce::Colours::black, DocumentWindow::closeButton | DocumentWindow::minimiseButton)
     {
         setUsingNativeTitleBar(true);
+        setWantsKeyboardFocus(false);
         content = new InstallerContentComponent();
         setContentOwned(content, true);
         centreWithSize(getWidth(), getHeight());
         setVisible(true);
+        juce::Component::SafePointer<InstallerWindow> safe(this);
+        juce::Timer::callAfterDelay(80, [safe] {
+            if (safe != nullptr)
+                safe->focusInitialControl();
+        });
+    }
+
+    void activeWindowStatusChanged() override
+    {
+        juce::DocumentWindow::activeWindowStatusChanged();
+        focusInitialControl();
+    }
+
+    std::unique_ptr<juce::ComponentTraverser> createKeyboardFocusTraverser() override
+    {
+        class InitialTraversal final : public juce::KeyboardFocusTraverser
+        {
+        public:
+            explicit InitialTraversal(InstallerWindow& owner) : window(owner) {}
+            juce::Component* getDefaultComponent(juce::Component* parent) override
+            {
+                if (parent == &window && window.content != nullptr)
+                    if (auto* target = window.content->initialFocusTarget())
+                        return target;
+                return juce::KeyboardFocusTraverser::getDefaultComponent(parent);
+            }
+        private:
+            InstallerWindow& window;
+        };
+        return std::make_unique<InitialTraversal>(*this);
     }
 
     void preview(int page) { content->previewPage(page); }
@@ -4937,6 +5015,14 @@ public:
     }
 
 private:
+    void focusInitialControl()
+    {
+        if (content != nullptr && isShowing() && isActiveWindow()
+            && (!hasKeyboardFocus(true) || hasKeyboardFocus(false)))
+            if (auto* target = content->initialFocusTarget())
+                target->grabKeyboardFocus();
+    }
+
     InstallerContentComponent* content = nullptr;
 };
 

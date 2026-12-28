@@ -301,6 +301,7 @@ public:
     void paint(juce::Graphics&) override;
     void resized() override;
     bool keyPressed(const juce::KeyPress&) override;
+    juce::Component* initialFocusTarget();
 
     // FileDragAndDropTarget
     bool isInterestedInFileDrag(const juce::StringArray& files) override;
@@ -445,8 +446,8 @@ private:
     void updateSpeedUi();
     void updateIndexButtons();  // Start / Resume / Pause text, role and enabled state
     void showSpeedInfo(bool shouldShow);
-    void browseForFile(juce::TextEditor& target, const juce::String& title, const juce::String& patterns);
-    void browseForFolder(juce::TextEditor& target, const juce::String& title);
+    void browseForPath(juce::Component& opener, juce::TextEditor& target, const juce::String& title,
+                       const juce::String& patterns, bool directory);
 
     SerumFinderAudioProcessor& audioProcessor;
     std::shared_ptr<SerumFinderAudioProcessor::UiState> uiState;
@@ -477,6 +478,7 @@ private:
     sf::InfoButton infoButton;  // opens the About panel, like the logo
     juce::TooltipWindow tooltipWindow { this, 500 };
 
+    bool wasShowing { false }, peerWasFocused { false };
     bool isDragOver { false };
     bool isIndexing { false };
     bool indexRunAnnounced { false };
@@ -541,7 +543,11 @@ private:
     juce::uint32 selectionSearchDueMs { 0 };
     juce::Label volumeLabel { {}, "Vol:" };
     juce::Slider volumeSlider;
-    juce::ComboBox synthFilterBox;
+    class SynthFilterBox : public juce::ComboBox
+    {
+    public:
+        void showPopup() override;
+    } synthFilterBox;
     a11y::AccessibleToggleButton excludeDrumsToggle { "Hide Drums" };
     a11y::AccessibleToggleButton excludeArpsToggle { "Hide Arps" };
     juce::Label topKLabel { {}, "Top-K:" };
@@ -550,7 +556,12 @@ private:
     juce::TextButton historyBtn { "History" };  // right end of the filter row
     std::unique_ptr<HistoryPanel> historyPanel;  // drop-down over the results, null while closed
     juce::Label queryInfoLabel;
-    sf::SmoothListBox resultsListBox;  // browser-like wheel scrolling (SFTheme.h)
+    template <typename Base>
+    class KeyboardListBox : public Base
+    {
+        bool keyPressed(const juce::KeyPress&) override;
+    };
+    KeyboardListBox<sf::SmoothListBox> resultsListBox;  // browser-like wheel scrolling (SFTheme.h)
 
     // Settings & Indexer view controls
 #if JUCE_MAC
@@ -572,7 +583,7 @@ private:
     juce::TextButton saveConfigBtn { "Save Paths" };
     juce::Array<LibraryEntry> libraries;
     std::unique_ptr<LibrariesListModel> librariesModel;
-    juce::ListBox librariesListBox;
+    KeyboardListBox<juce::ListBox> librariesListBox;
 
     // One button: Start / Resume while idle, Pause while indexing (the next start continues
     // where it stopped, so a separate Stop would do the same thing).
