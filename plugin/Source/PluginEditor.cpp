@@ -736,7 +736,7 @@ public:
     void mouseUp(const juce::MouseEvent& e) override
     {
         if (e.mods.isPopupMenu() && e.mouseWasClicked())
-            showContextMenu();
+            showContextMenu(true, false);
     }
 
     void mouseDrag(const juce::MouseEvent& e) override
@@ -759,15 +759,15 @@ private:
         return playHighBtn.isEnabled() || playLowBtn.isEnabled() || currentMatch.previewWavPath.isNotEmpty();
     }
 
-    void showContextMenu(bool canDefer = true)
+    void showContextMenu(bool canDefer = true, bool requiresFocus = true)
     {
         const auto path = currentMatch.presetPath;
         auto* peer = owner.getPeer();
         if (!isShowing() || peer == nullptr || isCurrentlyBlockedByAnotherModalComponent())
             return;
-        if (peer->isFocused() && !hasKeyboardFocus(true))
+        if (requiresFocus && peer->isFocused() && !hasKeyboardFocus(true))
             grabKeyboardFocus();
-        if (!peer->isFocused() || !hasKeyboardFocus(true))
+        if (requiresFocus && (!peer->isFocused() || !hasKeyboardFocus(true)))
         {
             if (canDefer)
                 juce::MessageManager::callAsync([safe = juce::Component::SafePointer<ResultRowComponent>(this), path] {
@@ -2472,6 +2472,8 @@ SerumFinderAudioProcessorEditor::~SerumFinderAudioProcessorEditor()
     liveEditors().removeAllInstancesOf(this);
     resultsListBox.setModel(nullptr);
     librariesListBox.setModel(nullptr);
+    statusLabel.removeMouseListener(&statusClickListener);
+    juce::PopupMenu::dismissAllActiveMenus();
     setLookAndFeel(nullptr);
 }
 

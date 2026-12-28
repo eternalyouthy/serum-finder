@@ -4858,11 +4858,16 @@ private:
                 names.addIfNotAlreadyThere(process.name, true);
             }
 
+        constexpr int maxDisplayedNames = 6;
+        auto displayedNames = names.joinIntoString(", ", 0, maxDisplayedNames);
+        if (names.size() > maxDisplayedNames)
+            displayedNames += " (+ " + juce::String(names.size() - maxDisplayedNames) + " more)";
+
         ConfirmOverlay::Spec s;
         s.title = tr("Force close running processes?");
         s.message = names.isEmpty() ? tr("No locking applications were detected.")
                                    : trf("Running applications: {0}.\n\nUnsaved projects in these applications will be lost.",
-                                         { names.joinIntoString(", ") });
+                                         { displayedNames });
         s.message += tr("\n\nSerum Finder background services will also be stopped.");
         s.primary = "Cancel";
         s.secondary = "Force close";

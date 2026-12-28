@@ -109,8 +109,19 @@ private:
         auto* editor = getParentComponent();
         if (isShowing() && editor != nullptr && focused != nullptr && focused != this
             && !isParentOf(focused) && (focused == editor || editor->isParentOf(focused)))
+        {
+            bool aboveThis = false;
+            for (auto* child : editor->getChildren())
+            {
+                if (child == this)
+                    aboveThis = true;
+                else if (aboveThis && child->isVisible() && dynamic_cast<ModalOverlay*>(child) != nullptr)
+                    return;
+            }
+
             if (auto* target = focusTarget.getComponent(); target != nullptr && target->isShowing() && target->isEnabled())
                 target->grabKeyboardFocus();
+        }
     }
 
     void stopFocusGuard()

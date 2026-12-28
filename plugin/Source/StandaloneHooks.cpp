@@ -387,8 +387,9 @@ public:
                     {
                         a11y::PopupKeys::prepare(*menu, "Options");
                         juce::ModalComponentManager::getInstance()->attachCallback(
-                            menu, juce::ModalCallbackFunction::create([opener](int) {
-                                a11y::restoreFocusAfterDismissal(opener);
+                            menu, juce::ModalCallbackFunction::create([opener](int result) {
+                                if (result == 0)
+                                    a11y::restoreFocusAfterDismissal(opener);
                             }));
                     }
                 };
@@ -484,11 +485,21 @@ public:
         options.filenameSuffix = ".settings";
         properties.setStorageParameters(options);
 
-        auto holder = std::make_unique<juce::StandalonePluginHolder>(properties.getUserSettings(), false);
         if (juce::Desktop::getInstance().getDisplays().displays.isEmpty())
-            headlessHolder = std::move(holder);
-        else
-            window = std::make_unique<StandaloneWindow>(getApplicationName(), std::move(holder));
+        {
+            headlessHolder = std::make_unique<juce::StandalonePluginHolder>(properties.getUserSettings(), false);
+            return;
+        }
+
+        // UIA events are suppressed until JUCE returns from initialise().
+        juce::MessageManager::callAsync([this] {
+            if (juce::JUCEApplicationBase::getInstance() == this && window == nullptr
+                && !juce::MessageManager::getInstance()->hasStopMessageBeenSent())
+            {
+                auto holder = std::make_unique<juce::StandalonePluginHolder>(properties.getUserSettings(), false);
+                window = std::make_unique<StandaloneWindow>(getApplicationName(), std::move(holder));
+            }
+        });
     }
 
     void shutdown() override
