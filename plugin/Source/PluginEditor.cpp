@@ -669,7 +669,7 @@ public:
             juce::AccessibilityActions().addAction(juce::AccessibilityActionType::press, [this] {
                 if (hasPreview())
                     owner.playMatchAtRow(rowIndex);
-            }));
+            }).addAction(juce::AccessibilityActionType::showMenu, [this] { showContextMenu(); }));
     }
 
     void mouseUp(const juce::MouseEvent& e) override
@@ -1876,15 +1876,11 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     setLookAndFeel(&lookAndFeel);
     themeToggle.onClick = [this] { setDarkTheme(!gPal.dark); };
     addAndMakeVisible(themeToggle);
-    // Must exist before setSize(): setSize() calls resized(), which lays out brandButton.
     brandButton = std::make_unique<BrandButton>();
     brandButton->onClick = [this] { showAbout(true); };
     addAndMakeVisible(*brandButton);
     infoButton.onClick = [this] { showAbout(true); };
     addAndMakeVisible(infoButton);
-    setSize(juce::jlimit(680, 2200, uiState->editorWidth), juce::jlimit(480, 1200, uiState->editorHeight));
-    setResizable(true, true);
-    setResizeLimits(680, 480, 2200, 1200);
 
     // Header
 
@@ -2019,7 +2015,7 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
 
     volumeSlider.setRange(0.0, 100.0, 1.0);
     volumeSlider.setSliderStyle(juce::Slider::LinearHorizontal);
-    volumeSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 44, 22);
+    volumeSlider.setTextBoxStyle(juce::Slider::TextBoxRight, true, 44, 22);
     volumeSlider.setTextValueSuffix("%");
     const float initialPct = std::pow(juce::jlimit(0.0f, 1.0f, audioProcessor.getPreviewGain()), 1.0f / 1.5f) * 100.0f;
     volumeSlider.setValue(juce::roundToInt(initialPct), juce::dontSendNotification);
@@ -2066,7 +2062,7 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     topKSlider.setRange(1, 20, 1);
     topKSlider.setValue(juce::jlimit(1, 20, uiState->topK), juce::dontSendNotification);
     topKSlider.setSliderStyle(juce::Slider::LinearHorizontal);
-    topKSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 36, 22);
+    topKSlider.setTextBoxStyle(juce::Slider::TextBoxRight, true, 36, 22);
     topKSlider.onValueChange = [this] { uiState->topK = juce::roundToInt(topKSlider.getValue()); };
     addAndMakeVisible(topKSlider);
 
@@ -2195,6 +2191,10 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
         pauseRecordBtn.setPaused(audioProcessor.isCapturePaused());
         updateRecordingUi();
     }
+
+    setSize(juce::jlimit(680, 2200, uiState->editorWidth), juce::jlimit(480, 1200, uiState->editorHeight));
+    setResizable(true, true);
+    setResizeLimits(680, 480, 2200, 1200);
 }
 
 juce::Component* SerumFinderAudioProcessorEditor::initialFocusTarget()
@@ -2219,7 +2219,9 @@ juce::Component* standaloneInitialFocusTarget(juce::AudioProcessorEditor* editor
 
 void SerumFinderAudioProcessorEditor::configureKeyboardFocus()
 {
-    setFocusContainerType(FocusContainerType::keyboardFocusContainer);
+    setFocusContainerType(audioProcessor.wrapperType == juce::AudioProcessor::wrapperType_Standalone
+                              ? FocusContainerType::focusContainer
+                              : FocusContainerType::keyboardFocusContainer);
     int order = 0;
     for (auto* control : std::initializer_list<juce::Component*> {
              brandButton.get(), &statusLabel, &restartBackendBtn, &searchTabBtn, &settingsTabBtn, &infoButton, &themeToggle,
@@ -2268,11 +2270,43 @@ bool SerumFinderAudioProcessorEditor::keyPressed(const juce::KeyPress& key)
             button->triggerClick();
             return true;
         }
-    return false;
+    if (a11y::is(key, juce::KeyPress::escapeKey))
+    {
+        for (auto* overlay : std::initializer_list<a11y::ModalOverlay*> {
+                 aboutOverlay.get(), fullVersionOverlay.get(), speedInfoOverlay.get(), historyPanel.get() })
+            if (overlay != nullptr && overlay->isShowing())
+                return overlay->keyPressed(key);
+
+        // The host can tear down the FX window while dispatching Escape.
+        return audioProcessor.wrapperType != juce::AudioProcessor::wrapperType_Standalone;
+    }
+
+    if (!a11y::isPlain(key))
+        return false;
+
+    const auto code = key.getKeyCode();
+    // JUCE 8.0.6 handles slider arrows but not Home and End.
+    if ((focused == &volumeSlider || focused == &topKSlider)
+        && (code == juce::KeyPress::homeKey || code == juce::KeyPress::endKey))
+    {
+        auto& slider = focused == &volumeSlider ? volumeSlider : topKSlider;
+        slider.setValue(code == juce::KeyPress::homeKey ? slider.getMinimum() : slider.getMaximum(),
+                        juce::sendNotificationSync);
+        return true;
+    }
+
+    return dynamic_cast<juce::Button*>(focused) != nullptr && isParentOf(focused)
+        && (code == juce::KeyPress::leftKey || code == juce::KeyPress::rightKey
+            || code == juce::KeyPress::upKey || code == juce::KeyPress::downKey);
 }
 
 bool SerumFinderAudioProcessorEditor::IndexLog::keyPressed(const juce::KeyPress& key)
 {
+    if (a11y::is(key, juce::KeyPress::escapeKey))
+        if (auto* editor = findParentComponentOfClass<SerumFinderAudioProcessorEditor>();
+            editor != nullptr && editor->keyPressed(key))
+            return true;
+
     const auto code = key.getKeyCode();
     if (code == juce::KeyPress::leftKey || code == juce::KeyPress::rightKey
         || code == juce::KeyPress::upKey || code == juce::KeyPress::downKey
@@ -2776,9 +2810,13 @@ void SerumFinderAudioProcessorEditor::resized()
         auto row1 = card.removeFromTop(rowH);
         speedTitleLbl.setBounds(row1.removeFromLeft(colW));
         row1.removeFromLeft(colGap);
-        speedSelector->setBounds(row1.removeFromLeft(juce::jmin(318, row1.getWidth() - 60)));
+        const auto selectorBounds = row1.removeFromLeft(juce::jmin(318, row1.getWidth() - 60));
+        if (speedSelector != nullptr)
+            speedSelector->setBounds(selectorBounds);
         row1.removeFromLeft(10);
-        speedInfoBtn->setBounds(row1.removeFromLeft(22).withSizeKeepingCentre(22, 22));
+        const auto infoBounds = row1.removeFromLeft(22).withSizeKeepingCentre(22, 22);
+        if (speedInfoBtn != nullptr)
+            speedInfoBtn->setBounds(infoBounds);
         row1.removeFromLeft(12);
         speedCaptionLbl.setBounds(row1);
 
@@ -3090,9 +3128,8 @@ void SerumFinderAudioProcessorEditor::timerCallback()
 {
     // The host can attach the native peer after constructing or showing the editor.
     auto* peer = getPeer();
-    const bool showing = isShowing() && peer != nullptr;
-    const bool peerFocused = showing && peer->isFocused();
-    if (showing && (!wasShowing || (peerFocused && !peerWasFocused))
+    const bool peerFocused = peer != nullptr && peer->isFocused();
+    if (isShowing() && peerFocused && !peerWasFocused
 #if JUCE_WINDOWS
         && audioProcessor.wrapperType != juce::AudioProcessor::wrapperType_Standalone
 #endif
@@ -3100,7 +3137,10 @@ void SerumFinderAudioProcessorEditor::timerCallback()
     {
         juce::Component::SafePointer<SerumFinderAudioProcessorEditor> safe(this);
         juce::Timer::callAfterDelay(80, [safe] {
-            if (safe == nullptr || !juce::Process::isForegroundProcess())
+            if (safe == nullptr || !safe->isShowing() || !juce::Process::isForegroundProcess())
+                return;
+            auto* currentPeer = safe->getPeer();
+            if (currentPeer == nullptr || !currentPeer->isFocused())
                 return;
             auto* focused = getCurrentlyFocusedComponent();
             if (focused == nullptr || focused == safe.getComponent() || focused == safe->getTopLevelComponent())
@@ -3108,7 +3148,6 @@ void SerumFinderAudioProcessorEditor::timerCallback()
                     target->grabKeyboardFocus();
         });
     }
-    wasShowing = showing;
     peerWasFocused = peerFocused;
 
     tickCounter++;
@@ -3304,10 +3343,15 @@ juce::Colour SerumFinderAudioProcessorEditor::colourForTone(SerumFinderAudioProc
 
 void SerumFinderAudioProcessorEditor::setQueryInfo(const juce::String& text, SerumFinderAudioProcessor::UiState::InfoTone tone)
 {
+    using Tone = SerumFinderAudioProcessor::UiState::InfoTone;
+    const bool announce = text.isNotEmpty() && (tone == Tone::Warning || tone == Tone::Danger)
+                       && (text != uiState->queryInfoText || tone != uiState->queryInfoTone);
     uiState->queryInfoText = text;
     uiState->queryInfoTone = tone;
     queryInfoLabel.setColour(juce::Label::textColourId, colourForTone(tone));
     queryInfoLabel.setText(text, juce::dontSendNotification);
+    if (announce)
+        announcer.say(text);
 }
 
 void SerumFinderAudioProcessorEditor::setStatusInfo(const juce::String& text, SerumFinderAudioProcessor::UiState::InfoTone tone)
@@ -4566,12 +4610,18 @@ void SerumFinderAudioProcessorEditor::createNewFolderInteractive()
                                      "Folder will be created inside:\n" + parentDir.getFullPathName(),
                                      juce::MessageBoxIconType::QuestionIcon);
                                  aw->addTextEditor("folderName", "Custom Serum Presets", "New folder name:");
+                                 auto* nameEdit = aw->getTextEditor("folderName");
+                                 nameEdit->setTitle("New folder name");
+                                 nameEdit->setExplicitFocusOrder(1);
                                  aw->addComboBox("synthType", { "Serum 1 (.fxp)", "Serum 2 (.SerumPreset)" }, "Synth:");
                                  auto* synthBox = aw->getComboBoxComponent("synthType");
                                  synthBox->setTitle("Synth");
+                                 synthBox->setExplicitFocusOrder(2);
                                  synthBox->setLookAndFeel(&safeThis->lookAndFeel);
                                  aw->addButton("Create", 1, juce::KeyPress(juce::KeyPress::returnKey));
+                                 aw->getButton("Create")->setExplicitFocusOrder(3);
                                  aw->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
+                                 aw->getButton("Cancel")->setExplicitFocusOrder(4);
 
                                  juce::Component::SafePointer<juce::AlertWindow> safeAw(aw);
                                  aw->enterModalState(
@@ -4777,11 +4827,12 @@ void SerumFinderAudioProcessorEditor::saveConfigAsync()
         if (seq != saves->newest.load())
             return;  // a newer save has the whole list
         const bool ok = client->saveConfig(payload, err);
-        juce::MessageManager::callAsync([safeThis, ok, err] {
-            if (safeThis == nullptr)
+        juce::MessageManager::callAsync([safeThis, ok, err, saves, seq] {
+            if (safeThis == nullptr || seq != saves->newest.load())
                 return;
-            safeThis->indexStatsLabel.setText(ok ? "Saved config.json." : ("Save failed: " + err),
-                                              juce::dontSendNotification);
+            const juce::String message = ok ? "Saved config.json." : ("Save failed: " + err);
+            safeThis->indexStatsLabel.setText(message, juce::dontSendNotification);
+            safeThis->announcer.say(message);
         });
     });
 }

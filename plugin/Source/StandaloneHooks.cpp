@@ -17,6 +17,9 @@
  #ifdef Component
   #undef Component
  #endif
+ #if JUCE_WINDOWS && JUCE_USE_CUSTOM_PLUGIN_STANDALONE_APP
+  #include "A11y/FocusRestore.h"
+ #endif
 
 namespace sf
 {
@@ -40,7 +43,7 @@ const bool registered = [] {
 #if JUCE_WINDOWS && JUCE_USE_CUSTOM_PLUGIN_STANDALONE_APP
 namespace
 {
-class StandaloneWindow final : public juce::StandaloneFilterWindow
+class StandaloneWindow final : public juce::StandaloneFilterWindow, private juce::FocusChangeListener
 {
 public:
     StandaloneWindow(const juce::String& name, std::unique_ptr<juce::StandalonePluginHolder> holder)
@@ -48,6 +51,26 @@ public:
                                  std::move(holder))
     {
         setWantsKeyboardFocus(false);
+        if (auto* content = getContentComponent())
+            content->setExplicitFocusOrder(2);
+        for (auto* child : getChildren())
+            if (auto* options = dynamic_cast<juce::Button*>(child);
+                options != nullptr && options->getName() == "Options")
+            {
+                options->setWantsKeyboardFocus(true);
+                options->setExplicitFocusOrder(1);
+                SafePointer<juce::Component> opener(options);
+                options->onClick = [opener] {
+                    // JUCE's button listener opens the menu before onClick runs.
+                    if (auto* menu = getCurrentlyModalComponent())
+                        juce::ModalComponentManager::getInstance()->attachCallback(
+                            menu, juce::ModalCallbackFunction::create([opener](int) {
+                                a11y::restoreFocusAfterDismissal(opener);
+                            }));
+                };
+                break;
+            }
+        juce::Desktop::getInstance().addFocusChangeListener(this);
         setVisible(true);
         SafePointer<StandaloneWindow> safe(this);
         juce::Timer::callAfterDelay(80, [safe] {
@@ -55,6 +78,8 @@ public:
                 safe->focusInitialControl();
         });
     }
+
+    ~StandaloneWindow() override { juce::Desktop::getInstance().removeFocusChangeListener(this); }
 
     void activeWindowStatusChanged() override
     {
@@ -71,8 +96,15 @@ public:
             juce::Component* getDefaultComponent(juce::Component* parent) override
             {
                 if (parent == &window)
-                    if (auto* target = window.initialFocusTarget())
+                {
+                    if (auto* target = window.lastFocused.getComponent(); target != nullptr
+                        && window.isParentOf(target) && target->isShowing() && target->isEnabled()
+                        && target->getWantsKeyboardFocus() && !target->isCurrentlyBlockedByAnotherModalComponent())
                         return target;
+                    if (!window.initialFocusApplied)
+                        if (auto* target = window.initialFocusTarget())
+                            return target;
+                }
                 return juce::KeyboardFocusTraverser::getDefaultComponent(parent);
             }
         private:
@@ -90,10 +122,27 @@ private:
 
     void focusInitialControl()
     {
-        if (isShowing() && isActiveWindow() && (!hasKeyboardFocus(true) || hasKeyboardFocus(false)))
+        auto* peer = getPeer();
+        if (initialFocusApplied || !isShowing() || !isActiveWindow() || peer == nullptr || !peer->isFocused())
+            return;
+
+        initialFocusApplied = true;
+        if (!hasKeyboardFocus(true))
             if (auto* target = initialFocusTarget())
                 target->grabKeyboardFocus();
     }
+
+    void globalFocusChanged(juce::Component* focused) override
+    {
+        if (focused != nullptr && isParentOf(focused))
+        {
+            lastFocused = focused;
+            initialFocusApplied = true;
+        }
+    }
+
+    SafePointer<juce::Component> lastFocused;
+    bool initialFocusApplied = false;
 };
 
 // Keep JUCE's Windows standalone settings and lifecycle; only the window subclass differs.

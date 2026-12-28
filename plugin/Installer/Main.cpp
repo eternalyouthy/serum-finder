@@ -2373,7 +2373,7 @@ public:
     enum class Mode { Check, Setup, InstallPython };
     enum class State { Unknown, Ready, NeedsSetup, NoPython, Failed };
 
-    std::function<void(const juce::String& line)> onLine;  // indexer thread
+    std::function<void(const juce::String& line, bool milestone)> onLine;  // worker thread
     std::function<void(State state, const juce::String& basePython, const juce::String& message)> onDone;  // indexer thread
 
     PythonEnvJob(juce::File root, Mode m) : juce::Thread("SerumFinderPythonEnv"), projectRoot(std::move(root)), mode(m) {}
@@ -2525,7 +2525,7 @@ private:
             p->kill();
     }
 
-    void emit(const juce::String& line)
+    void emit(const juce::String& line, bool milestone = true)
     {
         lastLine = line;
         if (line.startsWithIgnoreCase("ERROR:")
@@ -2535,7 +2535,7 @@ private:
             lastErrorLine = line;
         }
         if (onLine)
-            onLine(line);
+            onLine(line, milestone);
     }
 
     void done(State s, const juce::String& base, const juce::String& msg)
@@ -2592,14 +2592,14 @@ private:
                 auto line = juce::String::fromUTF8(rawPending.data(), (int) nl).trim();
                 rawPending.erase(0, nl + 1);
                 if (line.length() > 2)
-                    emit(line.substring(0, 140));
+                    emit(line.substring(0, 140), line.startsWith("Installing collected packages:"));
             }
         }
         if (!rawPending.empty() && !threadShouldExit())
         {
             auto tail = juce::String::fromUTF8(rawPending.data(), (int) rawPending.size()).trim();
             if (tail.length() > 2)
-                emit(tail.substring(0, 140));
+                emit(tail.substring(0, 140), tail.startsWith("Installing collected packages:"));
         }
         if (threadShouldExit())
         {
@@ -2946,7 +2946,6 @@ public:
 
     PythonBanner()
     {
-        setFocusContainerType(FocusContainerType::focusContainer);
         for (auto* b : { &primaryBtn, &secondaryBtn })
             addChildComponent(b);
         setTabOrder({ &primaryBtn, &secondaryBtn });
@@ -3125,7 +3124,6 @@ public:
 
     SetupPage()
     {
-        setFocusContainerType(FocusContainerType::focusContainer);
         env = detectEnvironment();
         mergeExistingConfig(env);
 
@@ -3232,29 +3230,6 @@ public:
     std::unique_ptr<juce::AccessibilityHandler> createAccessibilityHandler() override
     {
         return std::make_unique<juce::AccessibilityHandler>(*this, juce::AccessibilityRole::group);
-    }
-
-    std::unique_ptr<juce::ComponentTraverser> createFocusTraverser() override
-    {
-        class SetupAccessibilityTraversal final : public juce::FocusTraverser
-        {
-        public:
-            explicit SetupAccessibilityTraversal(juce::Button& install) : button(install) {}
-
-            std::vector<juce::Component*> getAllComponents(juce::Component* parent) override
-            {
-                auto children = juce::FocusTraverser::getAllComponents(parent);
-                // JUCE's default accessibility traversal omits disabled components.
-                if (button.getParentComponent() == parent && button.isVisible() && !button.isEnabled())
-                    children.push_back(&button);
-                return children;
-            }
-
-        private:
-            juce::Button& button;
-        };
-
-        return std::make_unique<SetupAccessibilityTraversal>(installBtn);
     }
 
     bool isPreparingPython() const { return pyJob != nullptr; }
@@ -3559,31 +3534,46 @@ private:
         if (reason.isNotEmpty())
             status.add(reason);
         installBtn.setDescription(status.joinIntoString(". "));
-        addFolderBtn.setDescription(status.joinIntoString(". "));
     }
 
     void runPythonJob(PythonEnvJob::Mode mode)
     {
         pyJob = std::make_unique<PythonEnvJob>(env.projectRoot, mode);
         juce::Component::SafePointer<SetupPage> safe(this);
-        pyJob->onLine = [safe](const juce::String& line) {
-            juce::MessageManager::callAsync([safe, line] { if (safe != nullptr) safe->pyBanner.setDetail(line); });
+        pyJob->onLine = [safe](const juce::String& line, bool milestone) {
+            juce::MessageManager::callAsync([safe, line, milestone] {
+                if (safe == nullptr)
+                    return;
+                safe->pyBanner.setDetail(line);
+                const auto now = juce::Time::getMillisecondCounterHiRes();
+                auto* peer = safe->getPeer();
+                if (milestone && now - safe->lastPythonSpeechMs >= 5000.0 && safe->isShowing()
+                    && peer != nullptr && peer->isFocused())
+                {
+                    safe->lastPythonSpeechMs = now;
+                    // Do not queue progress after focus changes or the job finishes.
+                    a11y::announce(*safe, trMessage(line));
+                }
+            });
         };
-        pyJob->onDone = [safe, mode](PythonEnvJob::State st, const juce::String&, const juce::String& msg) {
-            juce::MessageManager::callAsync([safe, mode, st, msg] {
+        pyJob->onDone = [safe](PythonEnvJob::State st, const juce::String&, const juce::String& msg) {
+            juce::MessageManager::callAsync([safe, st, msg] {
                 if (safe == nullptr)
                     return;
                 safe->pyJob.reset();
                 safe->pyBanner.setState(st, false, msg);
                 safe->updateInstallEnabled();
-                if (mode != PythonEnvJob::Mode::Check || st == PythonEnvJob::State::Failed)
-                    safe->announcer.say(trMessage(msg));
+                safe->pythonAnnouncer.clear();
+                safe->pythonAnnouncer.say(trMessage(msg));
             });
         };
         const juce::String title = mode == PythonEnvJob::Mode::Check ? "Checking Python environment..."
                                  : mode == PythonEnvJob::Mode::Setup ? "Installing Serum Finder components..."
                                                                      : "Installing Python...";
         pyBanner.setState(PythonEnvJob::State::Unknown, true, title);
+        pythonAnnouncer.clear();
+        pythonAnnouncer.say(trMessage(title));
+        lastPythonSpeechMs = juce::Time::getMillisecondCounterHiRes();
         updateInstallEnabled();
         pyJob->startThread();
     }
@@ -3700,6 +3690,8 @@ private:
     bool installBusy = false;
     a11y::Announcer announcer { *this };
     PythonBanner pyBanner;
+    a11y::Announcer pythonAnnouncer { *this };
+    double lastPythonSpeechMs = 0.0;
     std::unique_ptr<PythonEnvJob> pyJob;
 };
 
@@ -4375,6 +4367,9 @@ public:
 
     bool keyPressed(const juce::KeyPress& k) override
     {
+        if (isSystemShortcut(k.getModifiers(), [&k](int code) { return k.getKeyCode() == code; }))
+            return false;
+
         if (a11y::is(k, juce::KeyPress::escapeKey) || a11y::is(k, juce::KeyPress::returnKey))
         {
             finish(true);
@@ -4394,9 +4389,29 @@ public:
         return true;
     }
 
-    bool keyStateChanged(bool) override { return true; }
+    bool keyStateChanged(bool isKeyDown) override
+    {
+        const bool systemShortcut = isSystemShortcut(juce::ModifierKeys::getCurrentModifiers(),
+                                                     juce::KeyPress::isKeyCurrentlyDown);
+        const bool passThrough = systemShortcut || (!isKeyDown && systemShortcutHeld);
+        systemShortcutHeld = systemShortcut;
+        return !passThrough;
+    }
 
 private:
+    template <typename KeyMatches>
+    static bool isSystemShortcut(juce::ModifierKeys mods, KeyMatches matches)
+    {
+        if (mods.isAltDown() && (matches(juce::KeyPress::F4Key) || matches(juce::KeyPress::tabKey)))
+            return true;
+       #if JUCE_MAC
+        if (mods.isCommandDown() && (matches('Q') || matches('q')))
+            return true;
+       #endif
+        return false;
+    }
+
+    bool systemShortcutHeld = false;
     static constexpr int kPad = 24;
     static constexpr float kBadge = 40.0f;
 

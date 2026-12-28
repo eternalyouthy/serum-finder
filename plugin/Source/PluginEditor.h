@@ -478,7 +478,7 @@ private:
     sf::InfoButton infoButton;  // opens the About panel, like the logo
     juce::TooltipWindow tooltipWindow { this, 500 };
 
-    bool wasShowing { false }, peerWasFocused { false };
+    bool peerWasFocused { false };
     bool isDragOver { false };
     bool isIndexing { false };
     bool indexRunAnnounced { false };

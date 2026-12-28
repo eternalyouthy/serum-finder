@@ -1,6 +1,6 @@
 #pragma once
 
-#include <JuceHeader.h>
+#include <juce_gui_basics/juce_gui_basics.h>
 
 namespace a11y
 {
@@ -11,6 +11,10 @@ inline void restoreFocusAfterDismissal(juce::Component::SafePointer<juce::Compon
         if (opener == nullptr || !opener->isShowing() || !opener->isEnabled()
             || opener->isCurrentlyBlockedByAnotherModalComponent()
             || !juce::Process::isForegroundProcess())
+            return;
+
+        auto* peer = opener->getPeer();
+        if (peer == nullptr || !peer->isFocused())
             return;
 
         auto* focused = juce::Component::getCurrentlyFocusedComponent();
