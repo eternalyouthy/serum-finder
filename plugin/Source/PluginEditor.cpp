@@ -10,6 +10,7 @@
 
 // Set by StandaloneHooks.cpp in the desktop app; stays null inside a DAW (PlaybackDevice.h).
 juce::AudioDeviceManager* (*sf::standaloneDeviceManagerHook)() = nullptr;
+namespace sf { void (*standaloneSettingsA11yHook)() = nullptr; }
 
 namespace
 {
@@ -1942,6 +1943,9 @@ private:
 SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudioProcessor& p)
     : AudioProcessorEditor(&p), audioProcessor(p), uiState(p.getUiState())
 {
+    if (sf::standaloneSettingsA11yHook != nullptr)
+        sf::standaloneSettingsA11yHook();
+
     queryFormatManager.registerBasicFormats();
     static bool themePreferenceLoaded = false;
     if (!themePreferenceLoaded)
@@ -2397,13 +2401,23 @@ bool SerumFinderAudioProcessorEditor::keyPressed(const juce::KeyPress& key)
     }
 
     const auto code = key.getKeyCode();
-    // JUCE 8.0.6 handles slider arrows but not Home and End.
     if (a11y::isPlain(key) && (focused == &volumeSlider || focused == &topKSlider)
-        && (code == juce::KeyPress::homeKey || code == juce::KeyPress::endKey))
+        && (code == juce::KeyPress::homeKey || code == juce::KeyPress::endKey
+            || code == juce::KeyPress::pageUpKey || code == juce::KeyPress::pageDownKey
+            || code == juce::KeyPress::deleteKey || code == juce::KeyPress::backspaceKey))
     {
-        auto& slider = focused == &volumeSlider ? volumeSlider : topKSlider;
-        slider.setValue(code == juce::KeyPress::homeKey ? slider.getMinimum() : slider.getMaximum(),
-                        juce::sendNotificationSync);
+        const bool isVolume = focused == &volumeSlider;
+        auto& slider = isVolume ? volumeSlider : topKSlider;
+        const double pageStep = isVolume ? 10.0 : 5.0;
+        double value = slider.getValue();
+        if (code == juce::KeyPress::homeKey || code == juce::KeyPress::endKey)
+            value = code == juce::KeyPress::homeKey ? slider.getMinimum() : slider.getMaximum();
+        else if (code == juce::KeyPress::pageUpKey || code == juce::KeyPress::pageDownKey)
+            value += code == juce::KeyPress::pageUpKey ? pageStep : -pageStep;
+        else
+            value = isVolume ? 86.0 : 7.0;  // 86% is the rounded UI value for previewGain = 0.80.
+
+        slider.setValue(juce::jlimit(slider.getMinimum(), slider.getMaximum(), value), juce::sendNotificationSync);
         return true;
     }
 

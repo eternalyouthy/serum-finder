@@ -24,6 +24,7 @@
 namespace sf
 {
 extern juce::AudioDeviceManager* (*standaloneDeviceManagerHook)();  // PlaybackDevice.h
+extern void (*standaloneSettingsA11yHook)();  // PluginEditor.cpp
 #if JUCE_WINDOWS && JUCE_USE_CUSTOM_PLUGIN_STANDALONE_APP
 juce::Component* standaloneInitialFocusTarget(juce::AudioProcessorEditor*);
 #endif
@@ -31,7 +32,237 @@ juce::Component* standaloneInitialFocusTarget(juce::AudioProcessorEditor*);
 
 namespace
 {
+using Component = juce::Component;
+using KeyPress = juce::KeyPress;
+using SafeComponent = Component::SafePointer<Component>;
+
+bool containsDeviceSelector(Component& component)
+{
+    if (dynamic_cast<juce::AudioDeviceSelectorComponent*>(&component) != nullptr)
+        return true;
+    for (auto* child : component.getChildren())
+        if (containsDeviceSelector(*child))
+            return true;
+    return false;
+}
+
+class SettingsDialogA11y final : private juce::DeletedAtShutdown, private juce::FocusChangeListener,
+                                 private juce::ComponentListener, private juce::KeyListener,
+                                 private juce::AsyncUpdater
+{
+public:
+    explicit SettingsDialogA11y(juce::Desktop& desktopIn) : desktop(desktopIn)
+    {
+        desktop.addFocusChangeListener(this);
+    }
+
+    ~SettingsDialogA11y() override
+    {
+        desktop.removeFocusChangeListener(this);
+        detach();
+    }
+
+private:
+    void globalFocusChanged(Component* focused) override
+    {
+        if (dialog != nullptr)
+        {
+            if (focused == dialog.getComponent())
+                triggerAsyncUpdate();
+            return;
+        }
+
+        for (int i = 0; i < desktop.getNumComponents(); ++i)
+            if (auto* window = dynamic_cast<juce::DialogWindow*>(desktop.getComponent(i));
+                window != nullptr && window->isShowing())
+                if (auto* content = window->getContentComponent();
+                    content != nullptr && containsDeviceSelector(*content))
+                {
+                    dialog = window;
+                    opener = findOpener();
+                    window->addComponentListener(this);
+                    window->addKeyListener(this);
+                    triggerAsyncUpdate();
+                    return;
+                }
+    }
+
+    Component* findOpener() const
+    {
+        for (int i = 0; i < desktop.getNumComponents(); ++i)
+            if (auto* window = dynamic_cast<juce::StandaloneFilterWindow*>(desktop.getComponent(i)))
+            {
+                for (auto* child : window->getChildren())
+                    if (dynamic_cast<juce::Button*>(child) != nullptr && child->getName() == "Options"
+                        && child->isShowing() && child->isEnabled())
+                        return child;
+                if (auto* processor = window->getAudioProcessor())
+                    return processor->getActiveEditor();
+            }
+        return nullptr;
+    }
+
+    void configure(Component& component)
+    {
+        watched.emplace_back(&component);
+        component.addComponentListener(this);
+
+        const bool takesLabel = dynamic_cast<juce::ComboBox*>(&component) != nullptr
+                             || dynamic_cast<juce::ListBox*>(&component) != nullptr
+                             || dynamic_cast<juce::Button*>(&component) != nullptr;
+        auto* editor = dynamic_cast<juce::TextEditor*>(&component);
+        if (takesLabel || editor != nullptr || dynamic_cast<juce::Slider*>(&component) != nullptr)
+            component.setWantsKeyboardFocus(true);
+        if (editor != nullptr)
+            editor->addKeyListener(this);
+
+        if (takesLabel && component.getTitle().isEmpty())
+            if (auto* parent = component.getParentComponent())
+                for (auto* sibling : parent->getChildren())
+                    if (auto* label = dynamic_cast<juce::Label*>(sibling);
+                        label != nullptr && label->getAttachedComponent() == &component)
+                    {
+                        component.setTitle(label->getText().trim().trimCharactersAtEnd(":").trimEnd());
+                        break;
+                    }
+
+        if (auto* viewport = dynamic_cast<juce::Viewport*>(&component))
+        {
+            auto* list = viewport->findParentComponentOfClass<juce::ListBox>();
+            if (list == nullptr || list->getViewport() != viewport)
+            {
+                viewport->setWantsKeyboardFocus(false);
+                for (auto* bar : { &viewport->getVerticalScrollBar(), &viewport->getHorizontalScrollBar() })
+                {
+                    bar->setWantsKeyboardFocus(false);
+                    bar->setAccessible(false);
+                }
+            }
+        }
+
+        for (auto* child : component.getChildren())
+            configure(*child);
+    }
+
+    void handleAsyncUpdate() override
+    {
+        clearWatched();
+        auto* window = dynamic_cast<juce::DialogWindow*>(dialog.getComponent());
+        if (window == nullptr || !window->isShowing())
+            return;
+        if (auto* content = window->getContentComponent())
+        {
+            // JUCE's settings content wraps the selector and an optional mute button.
+            content->setFocusContainerType(Component::FocusContainerType::keyboardFocusContainer);
+            configure(*content);
+        }
+
+        juce::MessageManager::callAsync([safe = Component::SafePointer<juce::DialogWindow>(window)] {
+            if (safe == nullptr || !safe->isShowing() || safe->isCurrentlyBlockedByAnotherModalComponent())
+                return;
+            auto* peer = safe->getPeer();
+            auto* focused = Component::getCurrentlyFocusedComponent();
+            auto* content = safe->getContentComponent();
+            if (peer == nullptr || !peer->isFocused() || content == nullptr)
+                return;
+            if (focused != nullptr && safe->isParentOf(focused) && focused->getWantsKeyboardFocus()
+                && focused->isShowing() && focused->isEnabled())
+                return;
+            if (auto* first = content->createKeyboardFocusTraverser()->getDefaultComponent(content))
+                first->grabKeyboardFocus();
+        });
+    }
+
+    bool keyPressed(const KeyPress& key, Component*) override
+    {
+        if (key == KeyPress::escapeKey)
+        {
+            for (const auto& component : watched)
+                if (auto* combo = dynamic_cast<juce::ComboBox*>(component.getComponent());
+                    combo != nullptr && combo->isPopupActive())
+                {
+                    combo->hidePopup();
+                    return true;
+                }
+            if (dialog != nullptr && !dialog->isCurrentlyBlockedByAnotherModalComponent())
+            {
+                dialog->setVisible(false);
+                return true;
+            }
+        }
+        if (key == KeyPress::spaceKey)
+            for (auto* focused = Component::getCurrentlyFocusedComponent();
+                 focused != nullptr && focused != dialog.getComponent(); focused = focused->getParentComponent())
+                if (auto* list = dynamic_cast<juce::ListBox*>(focused))
+                    return list->keyPressed(KeyPress(KeyPress::returnKey));
+        return false;
+    }
+
+    void componentChildrenChanged(Component&) override { triggerAsyncUpdate(); }
+
+    void componentVisibilityChanged(Component& component) override
+    {
+        if (&component == dialog.getComponent() && !component.isShowing())
+            dismiss();
+    }
+
+    void componentBeingDeleted(Component& component) override
+    {
+        if (&component == dialog.getComponent())
+            dismiss();
+    }
+
+    void dismiss()
+    {
+        const auto target = opener;
+        detach();
+        juce::MessageManager::callAsync([target] {
+            if (target == nullptr || !target->isShowing() || !target->isEnabled()
+                || target->isCurrentlyBlockedByAnotherModalComponent() || !juce::Process::isForegroundProcess())
+                return;
+            auto* focused = Component::getCurrentlyFocusedComponent();
+            if (focused == nullptr || !focused->isShowing()
+                || focused->getTopLevelComponent() == target->getTopLevelComponent())
+                target->grabKeyboardFocus();
+        });
+    }
+
+    void clearWatched()
+    {
+        for (const auto& component : watched)
+            if (auto* live = component.getComponent())
+            {
+                live->removeComponentListener(this);
+                live->removeKeyListener(this);
+            }
+        watched.clear();
+    }
+
+    void detach()
+    {
+        cancelPendingUpdate();
+        clearWatched();
+        if (dialog != nullptr)
+        {
+            dialog->removeKeyListener(this);
+            dialog->removeComponentListener(this);
+            dialog = nullptr;
+        }
+        opener = nullptr;
+    }
+
+    juce::Desktop& desktop;
+    SafeComponent dialog;
+    SafeComponent opener;
+    std::vector<SafeComponent> watched;
+};
+
 const bool registered = [] {
+    sf::standaloneSettingsA11yHook = [] {
+        // Install after Desktop so the listener is removed before Desktop shuts down.
+        static const auto* listener = new SettingsDialogA11y(juce::Desktop::getInstance());
+        juce::ignoreUnused(listener);
+    };
     sf::standaloneDeviceManagerHook = []() -> juce::AudioDeviceManager* {
         auto* holder = juce::StandalonePluginHolder::getInstance();
         return holder != nullptr ? &holder->deviceManager : nullptr;
