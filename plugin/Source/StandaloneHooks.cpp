@@ -242,7 +242,15 @@ private:
                 && focused->isShowing() && focused->isEnabled())
                 return;
             if (auto* first = content->createKeyboardFocusTraverser()->getDefaultComponent(content))
+            {
+               #if JUCE_WINDOWS
+                // JUCE 8.0.6 reports giveAwayFocus() as another UIA focus event on the losing dialog.
+                if (focused == safe.getComponent())
+                    if (auto* handler = safe->getAccessibilityHandler(); handler != nullptr && handler->hasFocus(false))
+                        juce::AccessibilityHandler::clearCurrentlyFocusedHandler();
+               #endif
                 first->grabKeyboardFocus();
+            }
         });
     }
 
@@ -398,19 +406,18 @@ public:
         juce::Desktop::getInstance().addFocusChangeListener(this);
         setVisible(true);
         SafePointer<StandaloneWindow> safe(this);
-        juce::Timer::callAfterDelay(80, [safe] {
-            if (safe != nullptr)
-                safe->focusInitialControl();
+        juce::MessageManager::callAsync([safe] {
+            if (safe == nullptr)
+                return;
+            safe->opening = false;
+            auto* peer = safe->getPeer();
+            if (peer != nullptr && peer->isFocused() && safe->isShowing() && !safe->hasKeyboardFocus(true)
+                && !safe->isCurrentlyBlockedByAnotherModalComponent())
+                safe->grabKeyboardFocus();
         });
     }
 
     ~StandaloneWindow() override { juce::Desktop::getInstance().removeFocusChangeListener(this); }
-
-    void activeWindowStatusChanged() override
-    {
-        juce::DocumentWindow::activeWindowStatusChanged();
-        focusInitialControl();
-    }
 
     std::unique_ptr<juce::ComponentTraverser> createKeyboardFocusTraverser() override
     {
@@ -422,6 +429,9 @@ public:
             {
                 if (parent == &window)
                 {
+                    // WM_SETFOCUS runs inside setVisible; let HWND root focus settle before entering a child.
+                    if (window.opening)
+                        return nullptr;
                     if (auto* target = window.lastFocused.getComponent(); target != nullptr
                         && window.isParentOf(target) && target->isShowing() && target->isEnabled()
                         && target->getWantsKeyboardFocus() && !target->isCurrentlyBlockedByAnotherModalComponent())
@@ -445,18 +455,6 @@ private:
         return processor != nullptr ? sf::standaloneInitialFocusTarget(processor->getActiveEditor()) : nullptr;
     }
 
-    void focusInitialControl()
-    {
-        auto* peer = getPeer();
-        if (initialFocusApplied || !isShowing() || !isActiveWindow() || peer == nullptr || !peer->isFocused())
-            return;
-
-        initialFocusApplied = true;
-        if (!hasKeyboardFocus(true))
-            if (auto* target = initialFocusTarget())
-                target->grabKeyboardFocus();
-    }
-
     void globalFocusChanged(juce::Component* focused) override
     {
         if (focused != nullptr && isParentOf(focused))
@@ -467,6 +465,7 @@ private:
     }
 
     SafePointer<juce::Component> lastFocused;
+    bool opening = true;
     bool initialFocusApplied = false;
 };
 
