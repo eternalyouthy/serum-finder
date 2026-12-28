@@ -2095,6 +2095,12 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     }
     for (auto* ed : { &s1PluginEdit, &s2PluginEdit })
     {
+        ed->onEscapeKey = [this] {
+            if (settingsTabBtn.isShowing())
+                settingsTabBtn.grabKeyboardFocus();
+            else
+                searchTabBtn.grabKeyboardFocus();
+        };
         addChildComponent(*ed);
     }
 
@@ -2222,9 +2228,15 @@ void SerumFinderAudioProcessorEditor::configureKeyboardFocus()
     setFocusContainerType(audioProcessor.wrapperType == juce::AudioProcessor::wrapperType_Standalone
                               ? FocusContainerType::focusContainer
                               : FocusContainerType::keyboardFocusContainer);
+    if (brandButton != nullptr)
+    {
+        // The logo duplicates infoButton (both open About); keep it mouse-only to avoid a duplicate Tab stop.
+        brandButton->setWantsKeyboardFocus(false);
+        brandButton->setAccessible(false);
+    }
     int order = 0;
     for (auto* control : std::initializer_list<juce::Component*> {
-             brandButton.get(), &statusLabel, &restartBackendBtn, &searchTabBtn, &settingsTabBtn, &infoButton, &themeToggle,
+             &statusLabel, &restartBackendBtn, &searchTabBtn, &settingsTabBtn, &infoButton, &themeToggle,
              &recordBtn, &recordSourceBtn, &pauseRecordBtn, &inputPlayPauseBtn, waveformSelector.get(),
              &browseAudioBtn, &clearInputBtn, &playbackDeviceBtn, &volumeSlider, &synthFilterBox,
              &excludeDrumsToggle, &excludeArpsToggle, &topKSlider, &searchNowBtn, &historyBtn, &resultsListBox,
@@ -2277,8 +2289,17 @@ bool SerumFinderAudioProcessorEditor::keyPressed(const juce::KeyPress& key)
             if (overlay != nullptr && overlay->isShowing())
                 return overlay->keyPressed(key);
 
-        // The host can tear down the FX window while dispatching Escape.
-        return audioProcessor.wrapperType != juce::AudioProcessor::wrapperType_Standalone;
+        // Leave a focused TextEditor before letting Escape close the host window (RT-04).
+        if (dynamic_cast<juce::TextEditor*>(focused) != nullptr && isParentOf(focused))
+        {
+            if (settingsTabBtn.isShowing())
+                settingsTabBtn.grabKeyboardFocus();
+            else
+                searchTabBtn.grabKeyboardFocus();
+            return true;
+        }
+
+        return false;
     }
 
     if (!a11y::isPlain(key))
@@ -2339,7 +2360,7 @@ void SerumFinderAudioProcessorEditor::showAbout(bool shouldShow)
         juce::MessageManager::callAsync([safeThis, safeOverlay] {
             if (safeThis != nullptr && safeOverlay != nullptr)
             {
-                safeOverlay->restoreFocus(*safeThis->brandButton);
+                safeOverlay->restoreFocus(safeThis->infoButton);
                 safeThis->aboutOverlay.reset();
             }
         });
