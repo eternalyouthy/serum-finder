@@ -406,14 +406,30 @@ public:
         juce::Desktop::getInstance().addFocusChangeListener(this);
         setVisible(true);
         SafePointer<StandaloneWindow> safe(this);
-        juce::MessageManager::callAsync([safe] {
+        // A posted message can run before Windows delivers the HWND's initial UIA focus event.
+        juce::Timer::callAfterDelay(80, [safe] {
             if (safe == nullptr)
                 return;
             safe->opening = false;
             auto* peer = safe->getPeer();
-            if (peer != nullptr && peer->isFocused() && safe->isShowing() && !safe->hasKeyboardFocus(true)
-                && !safe->isCurrentlyBlockedByAnotherModalComponent())
-                safe->grabKeyboardFocus();
+            if (peer == nullptr || !peer->isFocused() || !safe->isShowing()
+                || safe->isCurrentlyBlockedByAnotherModalComponent())
+                return;
+
+            auto* target = safe->initialFocusTarget();
+            if (target == nullptr)
+                return;
+            if (target->hasKeyboardFocus(false))
+            {
+                // A duplicate keyboard focus request would not reassert UIA focus.
+                if (auto* handler = target->getAccessibilityHandler())
+                {
+                    juce::AccessibilityHandler::clearCurrentlyFocusedHandler();
+                    handler->grabFocus();
+                }
+            }
+            else if (!safe->hasKeyboardFocus(true) || safe->hasKeyboardFocus(false))
+                target->grabKeyboardFocus();
         });
     }
 
@@ -429,7 +445,7 @@ public:
             {
                 if (parent == &window)
                 {
-                    // WM_SETFOCUS runs inside setVisible; let HWND root focus settle before entering a child.
+                    // Defer automatic child focus during initial HWND activation.
                     if (window.opening)
                         return nullptr;
                     if (auto* target = window.lastFocused.getComponent(); target != nullptr
