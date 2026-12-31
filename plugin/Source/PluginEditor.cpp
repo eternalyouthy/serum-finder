@@ -87,6 +87,10 @@ class SerumFinderAudioProcessorEditor::HistoryPanel : public juce::Component,
 public:
     explicit HistoryPanel(SerumFinderAudioProcessorEditor& ownerRef) : owner(ownerRef)
     {
+        setTitle("Search history");
+        setDescription("Press Escape to close history.");
+        list.setTitle("Recent searches");
+        clearBtn.setTitle("Clear history");
         list.setModel(this);
         list.setRowHeight(kRowHeight);
         addAndMakeVisible(list);
@@ -195,6 +199,12 @@ private:
         void setRow(int r)
         {
             row = r;
+            if (juce::isPositiveAndBelow(row, panel.entries.size()))
+            {
+                const auto& e = panel.entries.getReference(row);
+                setTitle(e.title + ", " + e.kind + ", " + sf::history::formatWhen(e.timeMs));
+                setDescription(e.source + ". Click to load, or click the cross on the right to delete.");
+            }
             repaint();
         }
         void paint(juce::Graphics& g) override { panel.paintRow(g, row, getWidth(), getHeight(), hovered); }
@@ -379,6 +389,13 @@ public:
     {
         rowIndex = row;
         currentMatch = match;
+        setTitle(match.presetName + (match.synth == "serum2" ? ", Serum 2, " : ", Serum 1, ")
+                 + juce::String(match.scorePct, 1) + "% match");
+        setDescription(match.presetPath);
+        playHighBtn.setTitle("Preview high C4: " + match.presetName);
+        playLowBtn.setTitle("Preview low C2: " + match.presetName);
+        folderBtn.setTitle("Open folder for " + match.presetName);
+        dragHandle.setTitle("Drag preset " + match.presetName);
         isSelected = selected;
         const bool hasHigh = match.previewMidPath.isNotEmpty();
         const bool hasLow = match.previewLowPath.isNotEmpty() && juce::File(match.previewLowPath).existsAsFile();
@@ -526,6 +543,12 @@ public:
         current = entry;
         enabledToggle.setToggleState(entry.enabled, juce::dontSendNotification);
         const bool isS2 = (entry.synth == "serum2");
+        setTitle(entry.name);
+        setDescription(entry.path);
+        const auto folderLabel = entry.name + " (" + entry.path + ")";
+        enabledToggle.setTitle("Enable " + folderLabel);
+        synthBtn.setTitle("Change synth for " + folderLabel + (isS2 ? ", currently Serum 2" : ", currently Serum 1"));
+        removeBtn.setTitle("Remove folder " + folderLabel);
         synthBtn.setButtonText(isS2 ? "S2" : "S1");
         synthBtn.setColour(juce::TextButton::buttonColourId, isS2 ? gPal.serum2 : gPal.serum1);
         synthBtn.setColour(juce::TextButton::textColourOffId, juce::Colours::white);
@@ -1359,6 +1382,8 @@ public:
 
     void setSelected(const juce::String& id)
     {
+        setTitle("Indexing speed: " + speedLabel(id));
+        setDescription("Choose Half, Almost max or Maximum.");
         if (id != selected)
         {
             selected = id;
@@ -1445,6 +1470,9 @@ public:
         setWantsKeyboardFocus(true);
         okBtn.getProperties().set(sf::kRole, sf::kPrimary);
         okBtn.onClick = [this] { owner.showSpeedInfo(false); };
+        setTitle("How indexing speed works");
+        setDescription(speedExplanation());
+        okBtn.setTitle("Close indexing speed help");
         addAndMakeVisible(okBtn);
     }
 
@@ -1531,6 +1559,12 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     // Must exist before setSize(): setSize() calls resized(), which lays out brandButton.
     brandButton = std::make_unique<BrandButton>();
     brandButton->onClick = [this] { showAbout(true); };
+    brandButton->setTitle("About Serum Finder");
+    infoButton.setTitle("About Serum Finder and donations");
+    statusLabel.setTitle("Backend status");
+    restartBackendBtn.setTitle("Restart Serum Finder backend");
+    searchTabBtn.setTitle("Search tab");
+    settingsTabBtn.setTitle("Libraries & Indexer tab");
     addAndMakeVisible(*brandButton);
     infoButton.onClick = [this] { showAbout(true); };
     addAndMakeVisible(infoButton);
@@ -1600,6 +1634,10 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     addChildComponent(inputPlayPauseBtn);
 
     waveformSelector = std::make_unique<WaveformSelectorComponent>(*this);
+    waveformSelector->setTitle("Audio selection");
+    browseAudioBtn.setTitle("Browse or replace audio or preset");
+    inputPlayPauseBtn.setTitle("Play or pause input audio");
+    clearInputBtn.setTitle("Clear input");
     addChildComponent(*waveformSelector);
 
     longAudioHintLabel.setText(
@@ -1639,6 +1677,9 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
                                    "device. Remembered for next time.");
         recordSourceBtn.onClick = [this] { showRecordSourceMenu(); };
     }
+    recordBtn.setTitle(recordBtn.getButtonText());
+    recordSourceBtn.setTitle("Choose recording source");
+    pauseRecordBtn.setTitle("Pause recording");
     addChildComponent(recordBtn);  // shown by switchTab() only where hasRecordButton()
     pauseRecordBtn.setTooltip("Pause the recording; Resume continues it in the same take.");
     pauseRecordBtn.onClick = [this] { toggleRecordingPause(); };
@@ -1662,6 +1703,15 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
         }
 
     volumeLabel.setColour(juce::Label::textColourId, kTextMuted);
+    volumeSlider.setTitle("Preview volume");
+    synthFilterBox.setTitle("Filter by synth");
+    excludeDrumsToggle.setTitle("Hide drums");
+    excludeArpsToggle.setTitle("Hide arps");
+    topKSlider.setTitle("Maximum number of matches");
+    searchNowBtn.setTitle("Search");
+    historyBtn.setTitle("Search history");
+    queryInfoLabel.setTitle("Search status");
+    resultsListBox.setTitle("Search results");
     addAndMakeVisible(volumeLabel);
 
     volumeSlider.setRange(0.0, 100.0, 1.0);
@@ -1756,6 +1806,19 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     s1PluginBrowse.onClick = [this] { browseForFile(s1PluginEdit, "Select Serum 1 Plugin", "*.dll;*.vst3"); };
     s2PluginBrowse.onClick = [this] { browseForFolder(s2PluginEdit, "Select Serum2.vst3 Bundle"); };
 #endif
+    s1PluginEdit.setTitle("Serum 1 plugin path");
+    s2PluginEdit.setTitle("Serum 2 plugin path");
+    s1PluginBrowse.setTitle("Browse for Serum 1 plugin");
+    s2PluginBrowse.setTitle("Browse for Serum 2 plugin");
+    addLibBtn.setTitle("Add preset folder");
+    createLibBtn.setTitle("Create preset folder");
+    detectPathsBtn.setTitle("Auto-detect paths");
+    saveConfigBtn.setTitle("Save paths");
+    retryFailedToggle.setTitle("Retry failed presets");
+    librariesListBox.setTitle("Preset folders");
+    indexProgressBar.setTitle("Indexing progress");
+    indexStatsLabel.setTitle("Indexing statistics");
+    indexLogBox.setTitle("Indexing log");
     addChildComponent(s1PluginBrowse);
     addChildComponent(s2PluginBrowse);
 
@@ -1786,6 +1849,7 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
     speedInfoBtn = std::make_unique<SpeedInfoButton>();
     speedInfoBtn->setTooltip("What the speeds mean and how the number of workers is calculated");
     speedInfoBtn->onClick = [this] { showSpeedInfo(true); };
+    speedInfoBtn->setTitle("How indexing speed works");
     addChildComponent(*speedInfoBtn);
     speedSelector = std::make_unique<SpeedSelector>();
     speedSelector->onChange = [this](const juce::String& id) { setIndexSpeedAsync(id); };
@@ -1837,6 +1901,7 @@ SerumFinderAudioProcessorEditor::SerumFinderAudioProcessorEditor(SerumFinderAudi
         beginLiveRecordingView("this track", SerumFinderAudioProcessor::kCapturePeaksPerSecond,
                                SerumFinderAudioProcessor::kCaptureMaxSeconds);
         pauseRecordBtn.setPaused(audioProcessor.isCapturePaused());
+        pauseRecordBtn.setTitle(pauseRecordBtn.getButtonText() + " recording");
         updateRecordingUi();
     }
 }
@@ -1962,6 +2027,7 @@ void SerumFinderAudioProcessorEditor::repaintAll(juce::Component& c)
 
 void SerumFinderAudioProcessorEditor::applyThemeColours(const sf::Palette& oldPal)
 {
+    themeToggle.setTitle(gPal.dark ? "Theme: Dark" : "Theme: Light");
     // Keep the meaning of status colours (online / error / warning) across a theme switch
     for (auto* l : { &statusLabel, &volumeLabel, &topKLabel, &queryInfoLabel, &indexStatsLabel })
     {
@@ -2821,6 +2887,7 @@ void SerumFinderAudioProcessorEditor::syncSearchControlsFromState()
     longAudioHintLabel.setVisible(showHint);
 
     searchNowBtn.setButtonText(uiState->isSearching ? "Searching..." : "Search");
+    searchNowBtn.setTitle(searchNowBtn.getButtonText());
     searchNowBtn.setEnabled(hasFile && uiState->loadedSampleValid && !uiState->isSearching);
     queryInfoLabel.setColour(juce::Label::textColourId, colourForTone(uiState->queryInfoTone));
     queryInfoLabel.setText(uiState->queryInfoText, juce::dontSendNotification);
@@ -3160,6 +3227,7 @@ void SerumFinderAudioProcessorEditor::showHistory(bool shouldShow)
     {
         historyPanel.reset();
     }
+    historyBtn.setTitle(shouldShow ? "Close search history" : "Search history");
     historyBtn.setToggleState(shouldShow, juce::dontSendNotification);
 }
 
@@ -3302,6 +3370,7 @@ void SerumFinderAudioProcessorEditor::updatePlaybackDeviceButton()
     if (playbackFollower == nullptr)
         return;
     const auto current = playbackFollower->currentName();
+    playbackDeviceBtn.setTitle("Preview output device: " + (current.isNotEmpty() ? current : juce::String("No output")));
     auto label = playbackFollower->followsSystemDefault() ? juce::String("System default")
                                                            : (current.isNotEmpty() ? current : juce::String("No output"));
     playbackDeviceBtn.setButtonText("Output: " + label);
@@ -3399,6 +3468,8 @@ void SerumFinderAudioProcessorEditor::setRecordButtonRecording(bool isRecording)
 {
     recordBtn.getProperties().set(sf::kRole, isRecording ? sf::kDanger : sf::kGhost);
     recordBtn.setRecording(isRecording);
+    recordBtn.setTitle(isRecording ? "Stop recording and search" : (SerumFinderAudioProcessor::isCapturePlugin ? "Record" : "Record PC Audio"));
+    pauseRecordBtn.setTitle("Pause recording");
     if (isRecording)
     {
         recordBtn.setTooltip("Stop recording and search with what was recorded.");
@@ -3437,6 +3508,7 @@ void SerumFinderAudioProcessorEditor::toggleRecordingPause()
     else if (recorder != nullptr)
         recorder->setPaused(pause);
     pauseRecordBtn.setPaused(pause);
+    pauseRecordBtn.setTitle(pause ? "Resume recording" : "Pause recording");
     updateRecordingUi();
     repaint(liveWaveArea.getUnion(getDropZoneTitleBounds()));
 }
@@ -4321,6 +4393,7 @@ void SerumFinderAudioProcessorEditor::updateIndexButtons()
         startIndexBtn.setTooltip(resume ? "Continue with the " + juce::String(pendingCount) + " presets not indexed yet."
                                         : "Render and index the presets in the folders above.");
     }
+    startIndexBtn.setTitle(startIndexBtn.getButtonText());
     retryFailedToggle.setEnabled(!isIndexing);
     startIndexBtn.repaint();
 }

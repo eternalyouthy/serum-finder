@@ -36,6 +36,10 @@ inline const std::unordered_map<std::string, const char*>& table()
         { "About Serum Finder", "О Serum Finder" },
         { "Switch light / dark theme", "Светлая / тёмная тема" },
 
+        { "Language: English", "Язык: русский" },
+        { "Theme: Dark", "Тема: тёмная" },
+        { "Theme: Light", "Тема: светлая" },
+
         // Setup page
         { "Serum plugins", "Плагины Serum" },
         { "presets are rendered through these", "через них озвучиваются пресеты" },
@@ -53,6 +57,9 @@ inline const std::unordered_map<std::string, const char*>& table()
         { "Instrument", "Инструмент" },
         { "Capture (FX)", "Capture (FX)" },
         { "Change", "Изменить" },
+        { "Change {0}: {1}", "Изменить {0}: {1}" },
+        { "Remove folder {0}", "Убрать папку {0}" },
+        { "Python setup progress", "Ход настройки Python" },
         { "Not found - click Change", "Не найдено, нажмите «Изменить»" },
         { "Missing: ", "Нет файла: " },
         { "Folder not found: ", "Папка не найдена: " },
@@ -121,6 +128,8 @@ inline const std::unordered_map<std::string, const char*>& table()
         { "Components installed, but Python cannot import them.", "Компоненты установлены, но Python не может их загрузить." },
 
         // Index page
+        { "Indexing progress", "Ход индексации" },
+        { ", selected", ", выбрано" },
         { "Indexing your presets", "Индексация пресетов" },
         { "Indexing paused", "Индексация на паузе" },
         { "Every preset is played once through your Serum and fingerprinted, so the plugin can match "
@@ -205,6 +214,8 @@ inline const std::unordered_map<std::string, const char*>& table()
 
         // Done page
         { "Serum Finder is ready", "Serum Finder готов" },
+        { "Rescan plugins in your DAW and load Serum Finder as an instrument, or open the standalone app.",
+          "Обновите список плагинов в DAW и загрузите Serum Finder как инструмент или откройте отдельное приложение." },
         { "{0} of {1} presets indexed", "Проиндексировано {0} из {1} пресетов" },
         { "the plugin searches only these for now", "пока плагин ищет только среди них" },
         { "{0} presets indexed", "Проиндексировано пресетов: {0}" },
