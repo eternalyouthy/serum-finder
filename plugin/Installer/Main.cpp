@@ -2078,15 +2078,25 @@ public:
     void setPath(const juce::String& p)
     {
         path = p.trim();
+        updateTitles();
         repaint();
     }
     const juce::String& getPath() const { return path; }
+
+    void updateTitles()
+    {
+        const auto label = tr(caption.toRawUTF8());
+        const auto value = path.isEmpty() ? tr("Not found - click Change")
+                                          : pathExists() ? path : tr("Missing: ") + path;
+        setTitle(label + ": " + value);
+        changeBtn.setTitle(trf("Change {0}: {1}", { label, value }));
+    }
 
     void paint(juce::Graphics& g) override
     {
         const auto& p = paletteOf(*this);
         auto r = getLocalBounds().withTrimmedRight(changeBtn.getWidth() + 10);
-        const bool ok = path.isNotEmpty() && (isFolder ? juce::File(path).isDirectory() : juce::File(path).exists());
+        const bool ok = pathExists();
         g.setColour(ok ? p.success : p.warning);
         g.fillEllipse((float) r.getX(), r.getCentreY() - 4.0f, 8.0f, 8.0f);
         r.removeFromLeft(18);
@@ -2103,6 +2113,11 @@ public:
     void lookAndFeelChanged() override { changeBtn.setButtonText(tr("Change")); }
 
 private:
+    bool pathExists() const
+    {
+        return path.isNotEmpty() && (isFolder ? juce::File(path).isDirectory() : juce::File(path).exists());
+    }
+
     juce::String caption, path;
     bool isFolder;
     juce::TextButton changeBtn { "Change" };
@@ -2126,6 +2141,10 @@ public:
     void setFolder(const PresetFolder& f)
     {
         folder = f;
+        const auto name = f.name.isNotEmpty() ? f.name : juce::File(f.path).getFileName();
+        const auto count = f.presetCount < 0 ? juce::String() : trf("{0} presets", { withThousands(f.presetCount) }) + ", ";
+        setTitle(name + ", " + count + f.path);
+        removeBtn.setTitle(trf("Remove folder {0}", { name + " (" + f.path + ")" }));
         repaint();
     }
 
@@ -2191,9 +2210,12 @@ private:
 class Stepper : public juce::Component
 {
 public:
+    void updateTitle() { setTitle(step == 0 ? tr("Setup") : step == 1 ? tr("Install & index") : tr("Done")); }
+
     void setStep(int s)
     {
         step = s;
+        updateTitle();
         repaint();
     }
 
@@ -2875,6 +2897,9 @@ public:
         setTooltip(detail.isNotEmpty() ? (text + "\n" + detail) : text);
         primaryBtn.setVisible(false);
         secondaryBtn.setVisible(false);
+        setTitle(trMessage(text));
+        setDescription(trMessage(detail));
+        progress.setTitle(tr("Python setup progress"));
         progress.setVisible(busy);
         if (!busy && s == PythonEnvJob::State::NeedsSetup)
             show(primaryBtn, tr("Install components"), onSetup);
@@ -2900,6 +2925,7 @@ public:
     void setDetail(const juce::String& d)
     {
         detail = d;
+        setDescription(trMessage(detail));
         repaint();
     }
 
@@ -2912,6 +2938,7 @@ public:
         setState(state, isBusy, rawMessage);
         if (isBusy)
             detail = keepDetail;
+        setDescription(trMessage(detail));
     }
 
     void paint(juce::Graphics& g) override
@@ -2973,6 +3000,7 @@ private:
     void show(juce::TextButton& b, const juce::String& label, std::function<void()>& action)
     {
         b.setButtonText(label);
+        b.setTitle(label);
         b.onClick = [&action] { if (action) action(); };
         b.setVisible(true);
     }
@@ -3139,6 +3167,7 @@ public:
     void setBusy(bool busy)
     {
         installBusy = busy;
+        installBtn.setTitle(busy ? tr("Installing...") : tr("Install"));
         updateInstallEnabled();
         installBtn.setButtonText(busy ? tr("Installing...") : tr("Install"));
     }
@@ -3377,6 +3406,15 @@ private:
         forceCloseBtn.setTooltip(tr("Force-close any DAW or background Serum Finder process locking the Serum Finder plugins"));
         cfaToggle.setButtonText(tr("Allow Python renderer in Windows Defender Controlled Folder Access"));
         cfaToggle.setTooltip(tr("Prevents Windows Security 'Protected folder access blocked' alerts while Serum indexes presets."));
+        setTitle(tr("Setup"));
+        for (auto* row : { &s1Row, &s2Row, &vst3Row, &captureRow })
+            row->updateTitles();
+        folderList.setTitle(tr("Preset folders"));
+        addFolderBtn.setTitle(tr("Add a preset folder"));
+        installBtn.setTitle(installBtn.getButtonText());
+        uninstallBtn.setTitle(uninstallBtn.getButtonText());
+        forceCloseBtn.setTitle(forceCloseBtn.getButtonText());
+        cfaToggle.setTitle(cfaToggle.getButtonText());
         updateInstallEnabled();
     }
 
@@ -3489,6 +3527,8 @@ public:
         for (int i = 0; i < IndexSpeed::kIds.size(); ++i)
         {
             styleButton(speedBtns[i], IndexSpeed::kIds[i] == speed ? sf::kPrimary : sf::kGhost);
+            speedBtns[i].setTitle(tr("Indexing speed") + ": " + IndexSpeed::label(IndexSpeed::kIds[i])
+                                  + (IndexSpeed::kIds[i] == speed ? tr(", selected") : juce::String()));
             speedBtns[i].repaint();
         }
         repaint();
@@ -3502,6 +3542,7 @@ public:
         skipBtn.setEnabled(true);
         pauseBtn.setButtonText(running ? tr("Pause") : tr("Resume"));
         styleButton(pauseBtn, running ? sf::kGhost : sf::kPrimary);
+        pauseBtn.setTitle(pauseBtn.getButtonText());
         laterBtn.setVisible(!running);
         if (running && progress < 0.0)
             progress = -1.0;
@@ -3518,6 +3559,7 @@ public:
         pauseBtn.setEnabled(false);
         skipBtn.setEnabled(false);
         pauseBtn.setButtonText(tr("Pausing\xe2\x80\xa6"));
+        pauseBtn.setTitle(pauseBtn.getButtonText());
         repaint();
     }
 
@@ -3727,6 +3769,13 @@ private:
         skipBtn.setButtonText(tr("Continue anyway"));
         skipBtn.setTooltip(tr("Stop indexing and use the plugin with the presets indexed so far"));
         laterBtn.setButtonText(tr("Close and finish later"));
+        setTitle(tr("Install & index"));
+        progressBar.setTitle(tr("Indexing progress"));
+        infoBtn.setTitle(tr("How the speed is chosen"));
+        pauseBtn.setTitle(pauseBtn.getButtonText());
+        skipBtn.setTitle(skipBtn.getButtonText());
+        skipBtn.setDescription(tr("Stop indexing and use the plugin with the presets indexed so far"));
+        laterBtn.setTitle(laterBtn.getButtonText());
         setSpeed(speed);
         resized();
     }
@@ -3763,7 +3812,18 @@ public:
         nIndexed = indexed;
         nSkipped = skipped;
         nTotal = total;
+        updateTitles();
         repaint();
+    }
+
+    void updateTitles()
+    {
+        setTitle(tr("Serum Finder is ready"));
+        setDescription(summary() + ". "
+                       + tr("Rescan plugins in your DAW and load Serum Finder as an instrument, or open the standalone app.")
+                       + " " + tr("Drop any sample into it and drag a matching preset straight into Serum.")
+                       + " " + tr("Sound in your mix? Put \"Serum Finder Capture\" on it and press Record."));
+        finishBtn.setTitle(tr("Finish"));
     }
 
     juce::String summary() const
@@ -3900,6 +3960,10 @@ public:
         onDone = std::move(done);
         primaryBtn.setButtonText(tr(spec.primary.toRawUTF8()));
         secondaryBtn.setButtonText(tr(spec.secondary.toRawUTF8()));
+        setTitle(spec.title);
+        setDescription(spec.message);
+        primaryBtn.setTitle(primaryBtn.getButtonText());
+        secondaryBtn.setTitle(secondaryBtn.getButtonText());
         secondaryBtn.setVisible(spec.secondary.isNotEmpty());
         setVisible(true);
         toFront(true);
@@ -4089,6 +4153,7 @@ public:
 
         themeToggle.onClick = [this] {
             lf.setDark(!lf.isDark());
+            updateHeaderTitles();
             sendLookAndFeelChange();
             repaint();
         };
@@ -4100,6 +4165,7 @@ public:
         logoLink.onClick = [this] { showAbout(true); };
         addAndMakeVisible(logoLink);
         addAndMakeVisible(stepper);
+        updateHeaderTitles();
 
         setup.onInstall = [this] { install(); };
         setup.onUninstall = [this] { uninstall(); };
@@ -4279,9 +4345,19 @@ private:
         });
     }
 
+    void updateHeaderTitles()
+    {
+        logoLink.setTitle(tr("About Serum Finder"));
+        langButton.setTitle(tr("Language: English"));
+        themeToggle.setTitle(lf.isDark() ? tr("Theme: Dark") : tr("Theme: Light"));
+    }
+
     void setLanguage(bool russian)
     {
         sfi18n::setRussian(russian);
+        updateHeaderTitles();
+        stepper.updateTitle();
+        done.updateTitles();
         sf::saveLanguagePreference(russian ? "ru" : "en");
         themeToggle.setTooltip(tr("Switch light / dark theme"));
         langButton.setTooltip(tr("Language"));

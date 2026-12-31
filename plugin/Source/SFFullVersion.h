@@ -204,6 +204,16 @@ private:
 
     void updateTexts()
     {
+        setTitle(text("Полная версия Synth Finder", "Synth Finder full version"));
+        setDescription(text("Поиск по пресетам 17 синтезаторов: ", "Search presets from 17 synths: ")
+                       + "Serum 1, Serum 2, Omnisphere, Nexus, Analog Lab, Pigments, Vital, Phase Plant, Sylenth1, "
+                         "Spire, Diva, ANA 2, Hive, Bazille, ACE, Surge XT, ElectraX. "
+                       + text("Более точный поиск, новый интерфейс, встроенная клавиатура и избранное. Serum Finder остаётся бесплатным.",
+                              "More accurate search, new interface, built-in keyboard and favorites. Serum Finder stays free."));
+        ruBtn.setTitle(text("Русский язык", "Russian"));
+        enBtn.setTitle(text("Английский язык", "English"));
+        moreBtn.setTitle(text("Подробнее о Synth Finder в Telegram", "Learn more about Synth Finder on Telegram"));
+        closeBtn.setTitle(text("Закрыть и продолжить работу", "Close and keep working"));
         ruBtn.setToggleState(russian, juce::dontSendNotification);
         enBtn.setToggleState(!russian, juce::dontSendNotification);
         moreBtn.setButtonText(text("Подробнее об этом", "Learn more"));

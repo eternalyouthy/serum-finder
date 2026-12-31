@@ -27,6 +27,15 @@ public:
         : paletteOf(std::move(paletteFn)), onClose(std::move(onCloseFn))
     {
         setWantsKeyboardFocus(true);
+        setTitle("About Serum Finder");
+        setDescription("Version " + juce::String(ProjectInfo::versionString)
+                       + ". Idea: iBenji. Built by Claude & Gemini. ML and upkeep: eternalyouthy.");
+        githubBtn.setTitle("Serum Finder on GitHub");
+        telegramBtn.setTitle("Serum Finder Telegram channel");
+        fullVersionBtn.setTitle(fullVersionBtn.getButtonText());
+        coffeeBtn.setTitle("Donate via Buy Me a Coffee");
+        donateRubBtn.setTitle("Donate in rubles via Telegram");
+        closeBtn.setTitle("Close About");
         githubBtn.getProperties().set(kRole, kPrimary);
         githubBtn.onClick = [] { juce::URL(kRepoUrl).launchInDefaultBrowser(); };
         telegramBtn.getProperties().set(kRole, kPrimary);
